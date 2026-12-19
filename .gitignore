@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-server/
+dist-exe/
+.DS_Store
+*.log
+.env*
+!.env.example
+.panal-runtime.key
+.panal/
