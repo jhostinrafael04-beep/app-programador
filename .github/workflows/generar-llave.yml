@@ -1,0 +1,45 @@
+name: Generar llave de firma EXE
+
+on:
+  workflow_dispatch:
+    inputs:
+      password:
+        description: 'Escribe una contraseña secreta para tu llave (.pfx y .zip)'
+        required: true
+        type: string
+
+jobs:
+  generar-llave:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enmascarar contraseña en logs
+        shell: pwsh
+        env:
+          KEY_PASSWORD: ${{ inputs.password }}
+        run: |
+          Write-Host "::add-mask::$env:KEY_PASSWORD"
+
+      - name: Generar llave y empaquetar ZIP cifrado
+        shell: pwsh
+        env:
+          KEY_PASSWORD: ${{ inputs.password }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:KEY_PASSWORD)) {
+            Write-Error "Debes escribir una contraseña."
+            exit 1
+          }
+          .\scripts\generar-llave-actualizacion.ps1 -Password $env:KEY_PASSWORD
+          $sevenZip = if (Get-Command 7z -ErrorAction SilentlyContinue) { "7z" } else { "C:\Program Files\7-Zip\7z.exe" }
+          & $sevenZip a -tzip -mem=AES256 "-p$env:KEY_PASSWORD" "llave-actualizacion.zip" "llave-actualizacion\*" | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Subir llave cifrada para descargar
+        uses: actions/upload-artifact@v4
+        with:
+          name: llave-actualizacion-cifrada
+          path: llave-actualizacion.zip
+          retention-days: 1
+          if-no-files-found: error
