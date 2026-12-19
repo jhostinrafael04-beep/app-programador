@@ -1,0 +1,53 @@
+{
+  "appId": "com.panalcore.programacion",
+  "productName": "app-programacion",
+  "extraMetadata": {
+    "name": "app-programacion",
+    "main": "electron/main.cjs"
+  },
+  "directories": {
+    "output": "dist-exe"
+  },
+  "files": [
+    "electron/main.cjs",
+    "electron/preload.cjs",
+    "package.json",
+    "!node_modules/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "dist",
+      "to": "dist"
+    },
+    {
+      "from": "dist-server",
+      "to": "dist-server"
+    }
+  ],
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      },
+      {
+        "target": "portable",
+        "arch": [
+          "x64"
+        ]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "artifactName": "app-programacion-Setup-${version}.exe"
+  },
+  "portable": {
+    "artifactName": "app-programacion-Portable-${version}.exe"
+  }
+}
