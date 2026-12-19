@@ -1,0 +1,58 @@
+name: Build app-programacion EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build frontend (Vite)
+        run: npm run build
+
+      - name: Bundle backend server (esbuild)
+        run: npx esbuild server.ts --bundle --platform=node --target=node20 --format=cjs --external:vite --outfile=dist-server/server.cjs
+
+      - name: Install Electron packager
+        run: npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Package app-programacion .exe
+        run: npx electron-builder --win --x64 --config electron-builder.json --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-programacion-Windows-EXE
+          path: dist-exe/*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: app-programacion v1.0.${{ github.run_number }}
+          make_latest: "true"
+          generate_release_notes: true
+          files: dist-exe/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
