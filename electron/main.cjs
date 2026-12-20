@@ -15,7 +15,7 @@ function findFreePort() {
     probe.on('error', reject);
     probe.listen(0, '127.0.0.1', () => {
       const address = probe.address();
-      const port = typeof address === 'object' && address ? address.port : 3001;
+      const port = typeof address === 'object' && address ? address.port : 3000;
       probe.close(() => resolve(port));
     });
   });
@@ -26,14 +26,32 @@ function waitForServer(url, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const check = () => {
       const req = http.get(url, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 500) {
-          resolve();
-        } else if (Date.now() - start > timeoutMs) {
-          reject(new Error(`Servidor respondió con estado ${res.statusCode}`));
-        } else {
-          setTimeout(check, 250);
-        }
+        let raw = '';
+        res.on('data', (c) => {
+          raw += c.toString();
+        });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode < 400) {
+            resolve();
+            return;
+          }
+          if (res.statusCode === 403) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (parsed?.blocked && parsed?.error) {
+                reject(new Error(parsed.error));
+                return;
+              }
+            } catch {
+              // ignore parse error
+            }
+          }
+          if (Date.now() - start > timeoutMs) {
+            reject(new Error(`Servidor respondió con estado ${res.statusCode}`));
+          } else {
+            setTimeout(check, 250);
+          }
+        });
       });
       req.on('error', () => {
         if (Date.now() - start > timeoutMs) {
@@ -59,7 +77,7 @@ function stopServer() {
     try {
       serverProcess.kill();
     } catch {
-      // ignore
+      // ignore shutdown error
     }
     serverProcess = null;
   }
@@ -67,12 +85,12 @@ function stopServer() {
 
 function createWindow(port) {
   mainWindow = new BrowserWindow({
-    width: 1480,
-    height: 920,
-    minWidth: 1120,
-    minHeight: 720,
-    backgroundColor: '#0A0E14',
-    title: 'app-programacion',
+    width: 1440,
+    height: 900,
+    minWidth: 1080,
+    minHeight: 700,
+    backgroundColor: '#0B0F14',
+    title: 'app-programacion — Conectada a Panalcore (.panal)',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -112,24 +130,25 @@ if (!singleInstance) {
       const port = await findFreePort();
       const serverEntry = resolveBundledPath(path.join('dist-server', 'server.cjs'));
       const distDir = resolveBundledPath('dist');
-      // Shared folder with Panalcore so both apps connect exclusively through .panal/
-      const sharedPanalRoot = path.join(app.getPath('appData'), 'Panalcore');
+      const dataDir = path.join(app.getPath('appData'), 'Panalcore');
 
       if (!fs.existsSync(serverEntry)) {
         throw new Error(`No se encontró el servidor compilado en: ${serverEntry}`);
       }
 
-      fs.mkdirSync(sharedPanalRoot, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true });
 
       serverProcess = spawn(process.execPath, [serverEntry], {
-        cwd: sharedPanalRoot,
+        cwd: dataDir,
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
           NODE_ENV: 'production',
           PORT: String(port),
-          PANAL_DATA_DIR: sharedPanalRoot,
+          PANAL_DATA_DIR: dataDir,
           PANAL_DIST_DIR: distDir,
+          PANAL_EXEC_PATH: app.isPackaged ? process.execPath : '',
+          PANAL_STRICT_COMPANIONS: app.isPackaged ? '1' : '0',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -142,7 +161,7 @@ if (!singleInstance) {
       createWindow(port);
     } catch (err) {
       dialog.showErrorBox(
-        'Error iniciando app-programacion',
+        'Acceso bloqueado — app-programacion',
         err instanceof Error ? err.message : String(err)
       );
       stopServer();
