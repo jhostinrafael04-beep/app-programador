@@ -131,3 +131,44 @@ export interface VaultFileDetail {
   envelope: EncryptedEnvelope;
   decrypted: unknown;
 }
+
+export interface WorkspaceFileEntry {
+  path: string;
+  size: number;
+}
+
+export interface WorkspaceCheckOption {
+  id: string;
+  label: string;
+  command: string;
+}
+
+export interface WorkspaceScanResult {
+  projectDir: string;
+  projectName: string;
+  files: WorkspaceFileEntry[];
+  checks: WorkspaceCheckOption[];
+  canBuildExe: boolean;
+  exeHint: string;
+}
+
+export interface WorkspaceCheckResult {
+  ok: boolean;
+  checkId: string;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}
+
+export interface WorkspaceExeBuildResult {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  outputDir?: string;
+  artifacts?: string[];
+}
