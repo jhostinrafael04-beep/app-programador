@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { resolveOrGenerateProjectIcon } from './iconGenerator.ts';
 import type {
   WorkspaceCheckOption,
   WorkspaceCheckResult,
@@ -8,6 +9,10 @@ import type {
   WorkspaceFileEntry,
   WorkspaceScanResult,
 } from '../src/types.ts';
+
+export interface WorkspaceExeBuildResultWithIcon extends WorkspaceExeBuildResult {
+  iconPath?: string;
+}
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -142,6 +147,50 @@ function collectFilesSync(rootDir: string): WorkspaceFileEntry[] {
 
   walk(rootDir);
   return entries;
+}
+
+function inferProjectDescriptionSync(
+  rootDir: string,
+  files: WorkspaceFileEntry[],
+  explicitDescription?: string,
+  entryRelPath?: string
+): string {
+  const parts: string[] = [];
+  if (explicitDescription?.trim()) {
+    parts.push(explicitDescription.trim());
+  }
+
+  for (const docName of ['README.md', 'ARQUITECTURA.md', 'readme.md']) {
+    const docPath = path.join(rootDir, docName);
+    if (fs.existsSync(docPath)) {
+      try {
+        parts.push(fs.readFileSync(docPath, 'utf8').slice(0, 300));
+        break;
+      } catch {
+        // ignore read error
+      }
+    }
+  }
+
+  if (entryRelPath) {
+    const entryFull = path.join(rootDir, entryRelPath);
+    if (fs.existsSync(entryFull)) {
+      try {
+        parts.push(fs.readFileSync(entryFull, 'utf8').slice(0, 300));
+      } catch {
+        // ignore read error
+      }
+    }
+  }
+
+  parts.push(
+    files
+      .slice(0, 20)
+      .map((f) => f.path)
+      .join(' ')
+  );
+
+  return parts.join(' ').slice(0, 500);
 }
 
 function runCommand(
@@ -346,7 +395,7 @@ function inspectExeCapabilitySync(
   if (hasElectronBuilder) {
     return {
       canBuildExe: true,
-      exeHint: 'Proyecto Electron detectado: listo para compilar instalador/ejecutable Windows (.exe).',
+      exeHint: 'Proyecto Electron detectado: listo para compilar instalador/ejecutable Windows (.exe) con icono propio.',
     };
   }
 
@@ -354,7 +403,7 @@ function inspectExeCapabilitySync(
   if (pyEntry) {
     return {
       canBuildExe: true,
-      exeHint: `Entrada Python detectada (${pyEntry.relPath}): compilará con PyInstaller en modo silencioso sin ventana de consola (--noconsole).`,
+      exeHint: `Entrada Python detectada (${pyEntry.relPath}): compilará en modo silencioso (--noconsole) con icono automático o personalizado.`,
     };
   }
 
@@ -505,12 +554,40 @@ export async function runWorkspaceCheck(
   throw new Error(`Comprobación no soportada: ${checkId}`);
 }
 
-export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceExeBuildResult> {
+export async function buildWorkspaceExe(
+  projectDir: string,
+  options?: { customIconPath?: string; description?: string }
+): Promise<WorkspaceExeBuildResultWithIcon> {
   const rootDir = normalizeRootDir(projectDir);
   const files = collectFilesSync(rootDir);
+  const projectName = path.basename(rootDir) || 'app';
 
   const hasElectronBuilder = fs.existsSync(path.join(rootDir, 'electron-builder.json'));
   if (hasElectronBuilder) {
+    let appliedIconPath: string | undefined;
+    const existingBuildIco = path.join(rootDir, 'build', 'icon.ico');
+    const shouldGenerateIcon = Boolean(options?.customIconPath?.trim()) || !fs.existsSync(existingBuildIco);
+
+    if (shouldGenerateIcon) {
+      const description = inferProjectDescriptionSync(rootDir, files, options?.description);
+      const generatedIco = resolveOrGenerateProjectIcon({
+        projectDir: rootDir,
+        appName: projectName,
+        description,
+        customIconPath: options?.customIconPath,
+      });
+      if (generatedIco && fs.existsSync(generatedIco)) {
+        const buildDir = path.join(rootDir, 'build');
+        fs.mkdirSync(buildDir, { recursive: true });
+        fs.copyFileSync(generatedIco, existingBuildIco);
+        const generatedPng = path.join(rootDir, 'assets', 'app_icon.png');
+        if (fs.existsSync(generatedPng)) {
+          fs.copyFileSync(generatedPng, path.join(buildDir, 'icon.png'));
+        }
+        appliedIconPath = 'build/icon.ico';
+      }
+    }
+
     const buildRes = await runCommand('npm', ['run', 'build'], rootDir, 300_000);
     if (!buildRes.ok) {
       return {
@@ -518,6 +595,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
         command: 'npm run build',
         output: buildRes.output,
         durationMs: buildRes.durationMs,
+        iconPath: appliedIconPath,
       };
     }
     const pkgRes = await runCommand('npx', ['electron-builder', '--win'], rootDir, 360_000);
@@ -526,6 +604,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
       command: 'npx electron-builder --win',
       output: `${buildRes.output}\n${pkgRes.output}`.trim(),
       exePath: path.join(rootDir, 'release'),
+      iconPath: appliedIconPath,
       durationMs: buildRes.durationMs + pkgRes.durationMs,
     };
   }
@@ -540,7 +619,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
     };
   }
 
-  const rawSlug = path.basename(rootDir).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'app';
+  const rawSlug = projectName.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'app';
   const appSlug = rawSlug.replace(/^_+|_+$/g, '') || 'app';
   const pyCmd = await resolvePythonExecutable(rootDir);
 
@@ -548,6 +627,24 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
   if (process.platform === 'win32') {
     await runCommand('taskkill', ['/F', '/IM', `${appSlug}.exe`], rootDir, 8_000);
   }
+
+  // Generar icono automático o convertir el icono personalizado elegido por el usuario
+  const inferredDescription = inferProjectDescriptionSync(
+    rootDir,
+    files,
+    options?.description,
+    pyEntry.relPath
+  );
+  const generatedIconFull = resolveOrGenerateProjectIcon({
+    projectDir: rootDir,
+    appName: projectName,
+    description: inferredDescription,
+    customIconPath: options?.customIconPath,
+  });
+  const iconRelPath =
+    generatedIconFull && fs.existsSync(generatedIconFull)
+      ? path.relative(rootDir, generatedIconFull).replace(/\\/g, '/')
+      : undefined;
 
   // Detectar carpetas con módulos Python locales para empaquetar todos los submódulos
   const localPackages = new Set<string>();
@@ -563,7 +660,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
     localPackages.add(pyEntry.packageDir);
   }
 
-  // Incluir carpetas de configuración (YAML/JSON/INI) si existen en la raíz del proyecto
+  // Incluir carpetas de configuración y assets (incluyendo el icono recién generado)
   const dataDirs = new Set<string>();
   for (const candidate of ['configuracion', 'config', 'assets', 'data']) {
     const candidatePath = path.join(rootDir, candidate);
@@ -583,6 +680,10 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
     '--name',
     appSlug,
   ];
+
+  if (iconRelPath) {
+    pyArgs.push('--icon', iconRelPath);
+  }
 
   for (const pkg of localPackages) {
     pyArgs.push('--collect-submodules', pkg);
@@ -621,6 +722,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
       command: `${pyCmd} ${pyArgs.join(' ')}`,
       output: res.output,
       exePath: res.ok && fs.existsSync(expectedExe) ? expectedExe : undefined,
+      iconPath: iconRelPath,
       durationMs: res.durationMs,
     };
   } finally {
