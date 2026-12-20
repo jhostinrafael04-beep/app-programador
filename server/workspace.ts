@@ -4,352 +4,465 @@ import { spawn } from 'node:child_process';
 
 export interface WorkspaceFileEntry {
   path: string;
-  sizeBytes: number;
-  language: string;
+  size: number;
 }
 
 export interface WorkspaceCheckOption {
   id: string;
   label: string;
-  commandText: string;
+  command: string;
 }
 
 export interface WorkspaceScanResult {
-  rootPath: string;
+  projectDir: string;
   projectName: string;
   files: WorkspaceFileEntry[];
   checks: WorkspaceCheckOption[];
+  canBuildExe: boolean;
+  exeHint: string;
 }
 
 export interface WorkspaceCheckResult {
+  ok: boolean;
   checkId: string;
-  commandText: string;
+  command: string;
   exitCode: number;
-  passed: boolean;
+  stdout: string;
+  stderr: string;
   durationMs: number;
-  output: string;
+}
+
+export interface WorkspaceExeBuildResult {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  outputDir?: string;
+  artifacts?: string[];
 }
 
 const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
-  '.panal',
   'dist',
   'dist-exe',
   'dist-server',
   'build',
   '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
   '.venv',
   'venv',
-  '.pytest_cache',
-  'target',
+  '.panal',
 ]);
 
-const IGNORED_FILES = new Set(['.panal-runtime.key', 'bun.lock', 'package-lock.json']);
-const MAX_SCAN_FILES = 300;
-const MAX_FILE_READ_BYTES = 250 * 1024;
+const MAX_READ_BYTES = 512 * 1024;
+const MAX_SCAN_FILES = 500;
 
-function detectLanguageFromPath(filePath: string): string {
-  const ext = path.extname(filePath).toLowerCase();
-  switch (ext) {
-    case '.ts':
-    case '.tsx':
-      return 'typescript';
-    case '.js':
-    case '.jsx':
-    case '.mjs':
-    case '.cjs':
-      return 'javascript';
-    case '.py':
-      return 'python';
-    case '.rs':
-      return 'rust';
-    case '.go':
-      return 'go';
-    case '.sql':
-      return 'sql';
-    case '.cs':
-      return 'csharp';
-    case '.json':
-      return 'json';
-    case '.yml':
-    case '.yaml':
-      return 'yaml';
-    case '.md':
-      return 'markdown';
-    case '.css':
-      return 'css';
-    case '.html':
-      return 'html';
-    default:
-      return 'text';
-  }
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, '');
 }
 
-function isLikelyTextFile(filePath: string): boolean {
-  const ext = path.extname(filePath).toLowerCase();
-  const base = path.basename(filePath).toLowerCase();
-  if (
-    [
-      '.ts',
-      '.tsx',
-      '.js',
-      '.jsx',
-      '.mjs',
-      '.cjs',
-      '.py',
-      '.rs',
-      '.go',
-      '.sql',
-      '.cs',
-      '.json',
-      '.yml',
-      '.yaml',
-      '.md',
-      '.css',
-      '.html',
-      '.txt',
-      '.toml',
-      '.ini',
-      '.ps1',
-      '.sh',
-      '.env.example',
-    ].includes(ext)
-  ) {
-    return true;
+function normalizeRootDir(projectDir: string): string {
+  const trimmed = projectDir.trim();
+  if (!trimmed) {
+    throw new Error('Debes indicar la ruta de la carpeta del proyecto.');
   }
-  return ['dockerfile', 'makefile', 'requirements.txt', '.gitignore', '.gitkeep'].includes(base);
+  return path.resolve(trimmed);
 }
 
-export function resolveSafeWorkspaceRoot(rawPath: string): string {
-  const candidate = path.resolve(rawPath.trim());
-  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
-    throw new Error(`La carpeta no existe o no es un directorio válido: ${candidate}`);
+function ensureExistingRootDir(projectDir: string): string {
+  const root = normalizeRootDir(projectDir);
+  if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    throw new Error(`La carpeta no existe en disco: ${root}`);
   }
-  return candidate;
+  return root;
 }
 
-export function resolveSafeProjectFile(rootPath: string, relativePath: string): string {
-  const root = resolveSafeWorkspaceRoot(rootPath);
-  const cleanRel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!cleanRel || cleanRel.includes('..')) {
-    throw new Error('Ruta de archivo no permitida.');
+function resolveSafePath(rootDir: string, relativePath: string): string {
+  const cleanRel = relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleanRel || cleanRel.includes('\0')) {
+    throw new Error('Ruta de archivo inválida.');
   }
-  const segments = cleanRel.split('/');
-  if (segments.some((s) => IGNORED_DIRS.has(s) || s === '.panal-runtime.key' || s.endsWith('.dat'))) {
-    throw new Error('Acceso denegado a archivos protegidos o de sistema.');
-  }
-  const resolved = path.resolve(root, cleanRel);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
-    throw new Error('La ruta sale fuera de la carpeta del proyecto.');
+  const resolved = path.resolve(rootDir, cleanRel);
+  if (resolved !== rootDir && !resolved.startsWith(rootDir + path.sep)) {
+    throw new Error('Acceso denegado fuera de la carpeta del proyecto.');
   }
   return resolved;
 }
 
-export function detectWorkspaceChecks(rootPath: string): WorkspaceCheckOption[] {
-  const checks: WorkspaceCheckOption[] = [];
-  const pkgPath = path.join(rootPath, 'package.json');
+function collectFiles(rootDir: string): WorkspaceFileEntry[] {
+  const entries: WorkspaceFileEntry[] = [];
 
-  if (fs.existsSync(pkgPath)) {
+  function walk(currentDir: string, relPrefix: string) {
+    if (entries.length >= MAX_SCAN_FILES) return;
+    let items: fs.Dirent[];
     try {
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { scripts?: Record<string, string> };
-      const scripts = pkg.scripts ?? {};
-      if (scripts.test) checks.push({ id: 'npm:test', label: 'npm test', commandText: 'npm test' });
-      if (scripts.lint) checks.push({ id: 'npm:lint', label: 'npm run lint', commandText: 'npm run lint' });
-      if (scripts.typecheck) checks.push({ id: 'npm:typecheck', label: 'npm run typecheck', commandText: 'npm run typecheck' });
-      if (scripts.build) checks.push({ id: 'npm:build', label: 'npm run build', commandText: 'npm run build' });
+      items = fs.readdirSync(currentDir, { withFileTypes: true });
     } catch {
-      // ignore invalid package.json
+      return;
+    }
+
+    items.sort((a, b) => {
+      if (a.isDirectory() && !b.isDirectory()) return -1;
+      if (!a.isDirectory() && b.isDirectory()) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    for (const item of items) {
+      if (entries.length >= MAX_SCAN_FILES) break;
+      if (IGNORED_DIRS.has(item.name)) continue;
+
+      const absPath = path.join(currentDir, item.name);
+      const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+
+      if (item.isDirectory()) {
+        walk(absPath, relPath);
+      } else if (item.isFile()) {
+        try {
+          const stat = fs.statSync(absPath);
+          entries.push({ path: relPath, size: stat.size });
+        } catch {
+          // omit unreadable file
+        }
+      }
     }
   }
 
-  if (fs.existsSync(path.join(rootPath, 'tsconfig.json'))) {
-    checks.push({ id: 'npx:tsc', label: 'tsc --noEmit', commandText: 'npx tsc --noEmit' });
+  walk(rootDir, '');
+  return entries;
+}
+
+function readPackageJson(rootDir: string): {
+  scripts?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  dependencies?: Record<string, string>;
+} | null {
+  const pkgPath = path.join(rootDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  } catch {
+    return null;
   }
-  if (fs.existsSync(path.join(rootPath, 'Cargo.toml'))) {
-    checks.push({ id: 'cargo:test', label: 'cargo test', commandText: 'cargo test' });
+}
+
+function findPythonEntrypoint(rootDir: string, files: WorkspaceFileEntry[]): string | null {
+  const priorityCandidates = [
+    'Core/Guardian.py',
+    'main.py',
+    'app.py',
+    'run.py',
+    'guardian.py',
+    '__main__.py',
+  ];
+
+  const fileSet = new Set(files.map((f) => f.path));
+  for (const candidate of priorityCandidates) {
+    if (fileSet.has(candidate)) {
+      return candidate;
+    }
   }
-  if (fs.existsSync(path.join(rootPath, 'go.mod'))) {
-    checks.push({ id: 'go:test', label: 'go test ./...', commandText: 'go test ./...' });
+
+  const pyFiles = files
+    .map((f) => f.path)
+    .filter((p) => {
+      if (!p.endsWith('.py')) return false;
+      const lower = p.toLowerCase();
+      const base = path.posix.basename(lower);
+      if (lower.startsWith('tests/') || lower.includes('/tests/')) return false;
+      if (base.startsWith('test_') || base.endsWith('_test.py')) return false;
+      if (base === '__init__.py' || base === 'conftest.py' || base === 'setup.py') return false;
+      if (base === '_pyinstaller_entry.py') return false;
+      return true;
+    });
+
+  if (pyFiles.length === 0) return null;
+
+  // 1. Preferir archivo con bloque if __name__ == "__main__"
+  for (const rel of pyFiles) {
+    try {
+      const content = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+      if (/if\s+__name__\s*==\s*['"]__main__['"]/.test(content)) {
+        return rel;
+      }
+    } catch {
+      // ignore
+    }
   }
-  if (
-    fs.existsSync(path.join(rootPath, 'pytest.ini')) ||
-    fs.existsSync(path.join(rootPath, 'pyproject.toml')) ||
-    fs.existsSync(path.join(rootPath, 'tests'))
-  ) {
-    checks.push({ id: 'python:pytest', label: 'pytest', commandText: 'python -m pytest' });
+
+  // 2. Preferir nombres típicos de entrada en cualquier subcarpeta (ej. panal_guardian/guardian.py)
+  const preferredBasenames = ['main.py', 'guardian.py', 'app.py', 'cli.py', 'run.py', '__main__.py'];
+  for (const name of preferredBasenames) {
+    const match = pyFiles.find((p) => path.posix.basename(p).toLowerCase() === name);
+    if (match) return match;
+  }
+
+  // 3. Cualquier .py que no sea solo config.py
+  const nonConfig = pyFiles.find((p) => path.posix.basename(p).toLowerCase() !== 'config.py');
+  return nonConfig ?? pyFiles[0];
+}
+
+function detectAvailableChecks(rootDir: string, files: WorkspaceFileEntry[]): WorkspaceCheckOption[] {
+  const checks: WorkspaceCheckOption[] = [];
+  const pkg = readPackageJson(rootDir);
+  const scripts = pkg?.scripts ?? {};
+
+  if (scripts.test) {
+    checks.push({ id: 'npm:test', label: 'npm test', command: 'npm test' });
+  }
+  if (scripts.lint) {
+    checks.push({ id: 'npm:lint', label: 'npm run lint', command: 'npm run lint' });
+  }
+  if (scripts.typecheck) {
+    checks.push({ id: 'npm:typecheck', label: 'npm run typecheck', command: 'npm run typecheck' });
+  }
+  if (scripts.build) {
+    checks.push({ id: 'npm:build', label: 'npm run build', command: 'npm run build' });
+  }
+  if (fs.existsSync(path.join(rootDir, 'tsconfig.json')) && !scripts.lint && !scripts.typecheck) {
+    checks.push({ id: 'tsc', label: 'tsc --noEmit', command: 'npx tsc --noEmit' });
+  }
+
+  const hasPythonTests =
+    fs.existsSync(path.join(rootDir, 'pytest.ini')) ||
+    fs.existsSync(path.join(rootDir, 'pyproject.toml')) ||
+    files.some((f) => f.path.endsWith('.py'));
+
+  if (hasPythonTests) {
+    const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
+    checks.push({ id: 'pytest', label: 'pytest', command: `${pyCmd} -m pytest` });
+  }
+
+  if (fs.existsSync(path.join(rootDir, 'Cargo.toml'))) {
+    checks.push({ id: 'cargo:test', label: 'cargo test', command: 'cargo test' });
+  }
+
+  if (fs.existsSync(path.join(rootDir, 'go.mod'))) {
+    checks.push({ id: 'go:test', label: 'go test ./...', command: 'go test ./...' });
   }
 
   return checks;
 }
 
-export function scanWorkspaceProject(rawPath: string): WorkspaceScanResult {
-  const rootPath = resolveSafeWorkspaceRoot(rawPath);
-  const files: WorkspaceFileEntry[] = [];
+function getExeCapability(rootDir: string, files: WorkspaceFileEntry[]): { canBuildExe: boolean; exeHint: string } {
+  if (fs.existsSync(path.join(rootDir, 'electron-builder.json'))) {
+    return {
+      canBuildExe: true,
+      exeHint: 'Proyecto Electron detectado (electron-builder.json). Compilará instalador .exe con electron-builder.',
+    };
+  }
 
-  const walk = (dir: string, depth: number) => {
-    if (depth > 6 || files.length >= MAX_SCAN_FILES) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+  const pyEntry = findPythonEntrypoint(rootDir, files);
+  if (pyEntry) {
+    return {
+      canBuildExe: true,
+      exeHint: `Entrada Python detectada (${pyEntry}). Compilará ejecutable .exe con PyInstaller --onefile.`,
+    };
+  }
 
-    entries.sort((a, b) => {
-      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-      return a.name.localeCompare(b.name);
+  return {
+    canBuildExe: false,
+    exeHint: 'Agrega un archivo Python ejecutable (ej. main.py o panal_guardian/guardian.py) o electron-builder.json para compilar .exe.',
+  };
+}
+
+function runCommand(
+  cwd: string,
+  exe: string,
+  args: string[],
+  timeoutMs = 120_000
+): Promise<{ exitCode: number; stdout: string; stderr: string; durationMs: number }> {
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    const useShell = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
+    const child = spawn(exe, args, {
+      cwd,
+      shell: useShell,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        NO_COLOR: '1',
+        FORCE_COLOR: '0',
+        PYTHONIOENCODING: 'utf-8',
+      },
     });
 
-    for (const entry of entries) {
-      if (files.length >= MAX_SCAN_FILES) break;
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        walk(path.join(dir, entry.name), depth + 1);
-      } else if (entry.isFile()) {
-        if (IGNORED_FILES.has(entry.name) || entry.name.endsWith('.dat')) continue;
-        const full = path.join(dir, entry.name);
-        if (!isLikelyTextFile(full)) continue;
-        try {
-          const st = fs.statSync(full);
-          if (st.size > MAX_FILE_READ_BYTES) continue;
-          const rel = path.relative(rootPath, full).replace(/\\/g, '/');
-          files.push({
-            path: rel,
-            sizeBytes: st.size,
-            language: detectLanguageFromPath(full),
-          });
-        } catch {
-          // ignore unreadable file
-        }
-      }
-    }
-  };
+    let stdout = '';
+    let stderr = '';
+    let finished = false;
+    const maxBuffer = 250_000;
 
-  walk(rootPath, 0);
+    const timer = setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        child.kill('SIGTERM');
+        resolve({
+          exitCode: 124,
+          stdout: stripAnsi(stdout),
+          stderr: stripAnsi(`${stderr}\nTiempo límite excedido (${Math.round(timeoutMs / 1000)}s).`).trim(),
+          durationMs: Date.now() - startedAt,
+        });
+      }
+    }, timeoutMs);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < maxBuffer) {
+        stdout += chunk.toString('utf8');
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < maxBuffer) {
+        stderr += chunk.toString('utf8');
+      }
+    });
+
+    child.on('error', (err) => {
+      if (!finished) {
+        finished = true;
+        clearTimeout(timer);
+        resolve({
+          exitCode: 1,
+          stdout: stripAnsi(stdout),
+          stderr: stripAnsi(err.message),
+          durationMs: Date.now() - startedAt,
+        });
+      }
+    });
+
+    child.on('close', (code) => {
+      if (!finished) {
+        finished = true;
+        clearTimeout(timer);
+        resolve({
+          exitCode: typeof code === 'number' ? code : 1,
+          stdout: stripAnsi(stdout),
+          stderr: stripAnsi(stderr),
+          durationMs: Date.now() - startedAt,
+        });
+      }
+    });
+  });
+}
+
+export function scanWorkspaceProject(projectDir: string): WorkspaceScanResult {
+  const root = ensureExistingRootDir(projectDir);
+  const files = collectFiles(root);
+  const checks = detectAvailableChecks(root, files);
+  const { canBuildExe, exeHint } = getExeCapability(root, files);
 
   return {
-    rootPath,
-    projectName: path.basename(rootPath) || rootPath,
+    projectDir: root,
+    projectName: path.basename(root),
     files,
-    checks: detectWorkspaceChecks(rootPath),
+    checks,
+    canBuildExe,
+    exeHint,
   };
 }
 
-export function readWorkspaceFile(rootPath: string, relativePath: string): {
-  path: string;
-  content: string;
-  language: string;
-} {
-  const target = resolveSafeProjectFile(rootPath, relativePath);
-  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+export function readWorkspaceFile(projectDir: string, relativePath: string): { path: string; content: string } {
+  const root = ensureExistingRootDir(projectDir);
+  const absPath = resolveSafePath(root, relativePath);
+  if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
     throw new Error(`El archivo no existe: ${relativePath}`);
   }
-  const st = fs.statSync(target);
-  if (st.size > MAX_FILE_READ_BYTES) {
-    throw new Error('El archivo excede el tamaño máximo editable (250 KB).');
+  const stat = fs.statSync(absPath);
+  if (stat.size > MAX_READ_BYTES) {
+    throw new Error(`El archivo supera el límite de lectura (${Math.round(MAX_READ_BYTES / 1024)} KB).`);
   }
   return {
-    path: relativePath.replace(/\\/g, '/'),
-    content: fs.readFileSync(target, 'utf8'),
-    language: detectLanguageFromPath(target),
+    path: relativePath.replace(/\\/g, '/').replace(/^\/+/, ''),
+    content: fs.readFileSync(absPath, 'utf8'),
   };
 }
 
-export function writeWorkspaceFile(rootPath: string, relativePath: string, content: string): {
-  path: string;
-  sizeBytes: number;
-} {
-  const target = resolveSafeProjectFile(rootPath, relativePath);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, content, 'utf8');
+export function writeWorkspaceFile(
+  projectDir: string,
+  relativePath: string,
+  content: string
+): { path: string; size: number } {
+  const root = ensureExistingRootDir(projectDir);
+  const absPath = resolveSafePath(root, relativePath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, content, 'utf8');
   return {
-    path: relativePath.replace(/\\/g, '/'),
-    sizeBytes: Buffer.byteLength(content, 'utf8'),
+    path: relativePath.replace(/\\/g, '/').replace(/^\/+/, ''),
+    size: Buffer.byteLength(content, 'utf8'),
   };
 }
 
 export function writeGeneratedProjectToDisk(
-  baseDir: string,
-  projectName: string,
+  projectDir: string,
   files: Array<{ path: string; content: string }>
-): WorkspaceScanResult {
-  const safeBase = resolveSafeWorkspaceRoot(baseDir);
-  const safeFolder =
-    projectName
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'proyecto-panal';
+): { projectDir: string; writtenFiles: string[]; count: number } {
+  const root = normalizeRootDir(projectDir);
+  fs.mkdirSync(root, { recursive: true });
 
-  const projectRoot = path.resolve(safeBase, safeFolder);
-  fs.mkdirSync(projectRoot, { recursive: true });
-
+  const writtenFiles: string[] = [];
   for (const file of files) {
-    const rawRel = String(file.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!rawRel || rawRel.includes('..')) continue;
-
-    const cleanRel = rawRel.replace(/\/+$/, '');
-    const segments = cleanRel.split('/').filter(Boolean);
-    if (
-      segments.some(
-        (s) => s === '.git' || s === 'node_modules' || s === '.panal-runtime.key' || s.endsWith('.dat')
-      )
-    ) {
-      continue;
-    }
-
-    const fullDest = path.resolve(projectRoot, cleanRel);
-    if (!fullDest.startsWith(projectRoot + path.sep)) continue;
-
-    if (rawRel.endsWith('/')) {
-      fs.mkdirSync(fullDest, { recursive: true });
-      continue;
-    }
-
-    fs.mkdirSync(path.dirname(fullDest), { recursive: true });
-    fs.writeFileSync(fullDest, String(file.content ?? ''), 'utf8');
+    const cleanRel = String(file.path || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel) continue;
+    const absPath = resolveSafePath(root, cleanRel);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, String(file.content ?? ''), 'utf8');
+    writtenFiles.push(cleanRel);
   }
 
-  return scanWorkspaceProject(projectRoot);
+  return {
+    projectDir: root,
+    writtenFiles,
+    count: writtenFiles.length,
+  };
 }
 
-function resolveExecutable(cmd: string): string {
-  if (process.platform === 'win32' && (cmd === 'npm' || cmd === 'npx')) {
-    return `${cmd}.cmd`;
-  }
-  return cmd;
-}
-
-export function runWorkspaceCheck(rootPath: string, checkId: string): Promise<WorkspaceCheckResult> {
-  const root = resolveSafeWorkspaceRoot(rootPath);
-  const available = detectWorkspaceChecks(root);
+export async function runWorkspaceCheck(
+  projectDir: string,
+  checkId: string
+): Promise<WorkspaceCheckResult> {
+  const root = ensureExistingRootDir(projectDir);
+  const files = collectFiles(root);
+  const available = detectAvailableChecks(root, files);
   const chosen = available.find((c) => c.id === checkId);
+
   if (!chosen) {
-    return Promise.reject(new Error(`La verificación "${checkId}" no está disponible en este proyecto.`));
+    throw new Error(`Prueba no disponible en este proyecto: ${checkId}`);
   }
+
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
 
   let exe = '';
   let args: string[] = [];
+
   switch (checkId) {
     case 'npm:test':
-      exe = resolveExecutable('npm');
+      exe = npmCmd;
       args = ['test'];
       break;
     case 'npm:lint':
-      exe = resolveExecutable('npm');
+      exe = npmCmd;
       args = ['run', 'lint'];
       break;
     case 'npm:typecheck':
-      exe = resolveExecutable('npm');
+      exe = npmCmd;
       args = ['run', 'typecheck'];
       break;
     case 'npm:build':
-      exe = resolveExecutable('npm');
+      exe = npmCmd;
       args = ['run', 'build'];
       break;
-    case 'npx:tsc':
-      exe = resolveExecutable('npx');
+    case 'tsc':
+      exe = npxCmd;
       args = ['tsc', '--noEmit'];
+      break;
+    case 'pytest':
+      exe = pyCmd;
+      args = ['-m', 'pytest', '--color=no'];
       break;
     case 'cargo:test':
       exe = 'cargo';
@@ -359,162 +472,160 @@ export function runWorkspaceCheck(rootPath: string, checkId: string): Promise<Wo
       exe = 'go';
       args = ['test', './...'];
       break;
-    case 'python:pytest':
-      exe = process.platform === 'win32' ? 'python' : 'python3';
-      args = ['-m', 'pytest'];
-      break;
     default:
-      return Promise.reject(new Error('Comando de verificación no permitido.'));
+      throw new Error(`Comando de verificación no permitido: ${checkId}`);
   }
 
-  return new Promise((resolve) => {
-    const start = Date.now();
-    let output = '';
-    const MAX_OUT = 24000;
-    const append = (chunk: Buffer) => {
-      if (output.length < MAX_OUT) {
-        output += chunk.toString('utf8').slice(0, MAX_OUT - output.length);
+  const res = await runCommand(root, exe, args);
+  return {
+    ok: res.exitCode === 0,
+    checkId,
+    command: chosen.command,
+    exitCode: res.exitCode,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    durationMs: res.durationMs,
+  };
+}
+
+function listExeArtifacts(dirPath: string): string[] {
+  if (!fs.existsSync(dirPath)) return [];
+  try {
+    return fs
+      .readdirSync(dirPath)
+      .filter((name) => name.toLowerCase().endsWith('.exe'))
+      .map((name) => path.join(dirPath, name));
+  } catch {
+    return [];
+  }
+}
+
+export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceExeBuildResult> {
+  const root = ensureExistingRootDir(projectDir);
+  const files = collectFiles(root);
+  const startedAt = Date.now();
+
+  if (fs.existsSync(path.join(root, 'electron-builder.json'))) {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+    const pkg = readPackageJson(root);
+
+    let combinedStdout = '';
+    let combinedStderr = '';
+
+    if (pkg?.scripts?.build) {
+      const buildRes = await runCommand(root, npmCmd, ['run', 'build'], 180_000);
+      combinedStdout += buildRes.stdout;
+      combinedStderr += buildRes.stderr;
+      if (buildRes.exitCode !== 0) {
+        return {
+          ok: false,
+          command: 'npm run build',
+          exitCode: buildRes.exitCode,
+          stdout: combinedStdout,
+          stderr: combinedStderr,
+          durationMs: Date.now() - startedAt,
+        };
       }
+    }
+
+    const ebArgs = ['electron-builder', '--win', '--x64', '--config', 'electron-builder.json', '--publish', 'never'];
+    const ebRes = await runCommand(root, npxCmd, ebArgs, 300_000);
+    combinedStdout = `${combinedStdout}\n${ebRes.stdout}`.trim();
+    combinedStderr = `${combinedStderr}\n${ebRes.stderr}`.trim();
+
+    const distExeDir = path.join(root, 'dist-exe');
+    const distDir = path.join(root, 'dist');
+    const artifacts = [...listExeArtifacts(distExeDir), ...listExeArtifacts(distDir)];
+
+    return {
+      ok: ebRes.exitCode === 0,
+      command: `npx ${ebArgs.join(' ')}`,
+      exitCode: ebRes.exitCode,
+      stdout: combinedStdout,
+      stderr: combinedStderr,
+      durationMs: Date.now() - startedAt,
+      outputDir: fs.existsSync(distExeDir) ? distExeDir : distDir,
+      artifacts,
     };
-
-    const child = spawn(exe, args, {
-      cwd: root,
-      shell: process.platform === 'win32' && exe.endsWith('.cmd'),
-      env: { ...process.env, CI: 'true', FORCE_COLOR: '0' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
-      append(Buffer.from('\n[Tiempo límite de 60s alcanzado]\n'));
-    }, 60000);
-
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({
-        checkId,
-        commandText: chosen.commandText,
-        exitCode: 1,
-        passed: false,
-        durationMs: Date.now() - start,
-        output: `No se pudo ejecutar "${chosen.commandText}": ${err.message}`,
-      });
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      const exitCode = typeof code === 'number' ? code : 1;
-      resolve({
-        checkId,
-        commandText: chosen.commandText,
-        exitCode,
-        passed: exitCode === 0,
-        durationMs: Date.now() - start,
-        output: output.trim() || (exitCode === 0 ? 'Completado sin errores.' : 'El proceso finalizó con error.'),
-      });
-    });
-  });
-}
-
-function findPythonEntrypoint(root: string): string | null {
-  const candidates = ['Core/Guardian.py', 'core/guardian.py', 'main.py', 'app.py', 'run.py'];
-  for (const rel of candidates) {
-    if (fs.existsSync(path.join(root, rel))) return rel;
   }
-  return null;
-}
 
-export function buildWorkspaceExe(rootPath: string): Promise<WorkspaceCheckResult> {
-  const root = resolveSafeWorkspaceRoot(rootPath);
-  const projectName =
-    (path.basename(root) || 'App')
-      .replace(/[^a-zA-Z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'App';
-
-  const pyEntry = findPythonEntrypoint(root);
-  const hasElectron = fs.existsSync(path.join(root, 'electron-builder.json'));
-
-  let exe = '';
-  let args: string[] = [];
-  let commandText = '';
-
-  if (pyEntry) {
-    exe = process.platform === 'win32' ? 'python' : 'python3';
-    args = ['-m', 'PyInstaller', '--onefile', '--noconfirm', '--paths', '.', '--name', projectName, pyEntry];
-    commandText = `python -m PyInstaller --onefile --name ${projectName} ${pyEntry}`;
-  } else if (hasElectron) {
-    exe = resolveExecutable('npx');
-    args = ['electron-builder', '--win', '--x64', '--config', 'electron-builder.json', '--publish', 'never'];
-    commandText = 'npx electron-builder --win --x64';
-  } else {
-    return Promise.reject(
-      new Error('No se detectó punto de entrada Python (ej. Core/Guardian.py o main.py) ni electron-builder.json para compilar .exe.')
+  const pyEntry = findPythonEntrypoint(root, files);
+  if (!pyEntry) {
+    throw new Error(
+      'No se detectó ningún punto de entrada Python (ej. main.py, panal_guardian/guardian.py o Core/Guardian.py) ni electron-builder.json.'
     );
   }
 
-  return new Promise((resolve) => {
-    const start = Date.now();
-    let output = '';
-    const MAX_OUT = 24000;
-    const append = (chunk: Buffer) => {
-      if (output.length < MAX_OUT) {
-        output += chunk.toString('utf8').slice(0, MAX_OUT - output.length);
+  const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
+  const appSlug = path.basename(root).replace(/[^a-zA-Z0-9._-]/g, '_') || 'panal-app';
+  const entrySegments = pyEntry.split('/');
+  const packageFolder = entrySegments.length > 1 ? entrySegments[0] : '';
+
+  let targetScript = pyEntry;
+  let tempEntryPath = '';
+
+  if (packageFolder) {
+    try {
+      const entrySource = fs.readFileSync(path.join(root, pyEntry), 'utf8');
+      const hasRelativeImport = /^\s*from\s+\./m.test(entrySource);
+      if (hasRelativeImport) {
+        const moduleName = pyEntry.replace(/\.py$/i, '').replace(/\//g, '.');
+        tempEntryPath = path.join(root, '_pyinstaller_entry.py');
+        fs.writeFileSync(
+          tempEntryPath,
+          [
+            'import runpy',
+            `import ${moduleName}`,
+            '',
+            "if __name__ == '__main__':",
+            `    runpy.run_module('${moduleName}', run_name='__main__')`,
+            '',
+          ].join('\n'),
+          'utf8'
+        );
+        targetScript = '_pyinstaller_entry.py';
       }
+    } catch {
+      // fallback to direct script
+    }
+  }
+
+  const pyArgs = [
+    '-m',
+    'PyInstaller',
+    '--noconfirm',
+    '--onefile',
+    '--paths',
+    '.',
+    ...(packageFolder ? ['--collect-submodules', packageFolder] : []),
+    '--name',
+    appSlug,
+    targetScript,
+  ];
+
+  try {
+    const res = await runCommand(root, pyCmd, pyArgs, 300_000);
+    const distDir = path.join(root, 'dist');
+    const artifacts = listExeArtifacts(distDir);
+
+    return {
+      ok: res.exitCode === 0,
+      command: `${pyCmd} ${pyArgs.join(' ')}`,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      durationMs: res.durationMs,
+      outputDir: distDir,
+      artifacts,
     };
-
-    const child = spawn(exe, args, {
-      cwd: root,
-      shell: process.platform === 'win32' && exe.endsWith('.cmd'),
-      env: { ...process.env, CI: 'true', FORCE_COLOR: '0' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => {
+  } finally {
+    if (tempEntryPath && fs.existsSync(tempEntryPath)) {
       try {
-        child.kill();
+        fs.unlinkSync(tempEntryPath);
       } catch {
-        // ignore
+        // ignore cleanup error
       }
-      append(Buffer.from('\n[Tiempo límite de 180s alcanzado]\n'));
-    }, 180000);
-
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      resolve({
-        checkId: 'exe:build',
-        commandText,
-        exitCode: 1,
-        passed: false,
-        durationMs: Date.now() - start,
-        output: `Error ejecutando compilador (.exe): ${err.message}`,
-      });
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      const exitCode = typeof code === 'number' ? code : 1;
-      const outFile = pyEntry ? path.join(root, 'dist', `${projectName}.exe`) : path.join(root, 'dist-exe');
-      resolve({
-        checkId: 'exe:build',
-        commandText,
-        exitCode,
-        passed: exitCode === 0,
-        durationMs: Date.now() - start,
-        output:
-          exitCode === 0
-            ? `EXE compilado correctamente en: ${outFile}\n\n${output.trim()}`
-            : output.trim() || 'Falló la compilación del .exe (asegúrate de tener Python y "pip install pyinstaller" en tu PC).',
-      });
-    });
-  });
+    }
+  }
 }
