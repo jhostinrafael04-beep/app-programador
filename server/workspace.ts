@@ -132,9 +132,10 @@ async function collectFiles(rootDir: string): Promise<WorkspaceFileEntry[]> {
         if (stat.size <= MAX_TEXT_FILE_BYTES) {
           entries.push({
             path: rel,
+            name: path.posix.basename(rel),
             size: stat.size,
             language: detectLanguage(rel),
-          });
+          } as WorkspaceFileEntry);
         }
       }
     }
@@ -377,15 +378,18 @@ export async function scanWorkspaceProject(projectDir: string): Promise<Workspac
   const files = await collectFiles(rootDir);
   const checks = detectChecks(rootDir, files);
   const { canBuildExe, exeHint } = await inspectExeCapability(rootDir, files);
+  const name = path.basename(rootDir) || rootDir;
 
   return {
+    rootDir,
     projectDir: rootDir,
-    projectName: path.basename(rootDir) || rootDir,
+    name,
+    projectName: name,
     files,
     checks,
     canBuildExe,
     exeHint,
-  };
+  } as WorkspaceScanResult;
 }
 
 export const scanWorkspace = scanWorkspaceProject;
@@ -394,20 +398,29 @@ export async function writeGeneratedProjectToDisk(
   projectDirOrOpts:
     | string
     | {
+        rootDir?: string;
         projectDir?: string;
         targetDir?: string;
         files?: Array<{ path: string; content: string }>;
       },
-  maybeFiles?: Array<{ path: string; content: string }>
+  maybeFilesOrFolder?: Array<{ path: string; content: string }> | string,
+  maybeFilesThird?: Array<{ path: string; content: string }>
 ): Promise<WorkspaceScanResult> {
-  const rawDir =
-    typeof projectDirOrOpts === 'string'
-      ? projectDirOrOpts
-      : projectDirOrOpts?.projectDir || projectDirOrOpts?.targetDir || '';
-  const files =
-    typeof projectDirOrOpts === 'string'
-      ? maybeFiles || []
-      : projectDirOrOpts?.files || maybeFiles || [];
+  let rawDir = '';
+  let files: Array<{ path: string; content: string }> = [];
+
+  if (typeof projectDirOrOpts === 'string') {
+    if (typeof maybeFilesOrFolder === 'string') {
+      rawDir = path.join(projectDirOrOpts, maybeFilesOrFolder);
+      files = maybeFilesThird || [];
+    } else {
+      rawDir = projectDirOrOpts;
+      files = maybeFilesOrFolder || [];
+    }
+  } else {
+    rawDir = projectDirOrOpts?.rootDir || projectDirOrOpts?.projectDir || projectDirOrOpts?.targetDir || '';
+    files = projectDirOrOpts?.files || (Array.isArray(maybeFilesOrFolder) ? maybeFilesOrFolder : []) || [];
+  }
 
   const rootDir = normalizeRootDir(rawDir);
   await fs.mkdir(rootDir, { recursive: true });
@@ -426,11 +439,16 @@ export const materializeWorkspace = writeGeneratedProjectToDisk;
 export async function readWorkspaceFile(
   projectDir: string,
   relativePath: string
-): Promise<{ path: string; content: string }> {
+): Promise<{ path: string; name: string; content: string; language: string }> {
   const rootDir = normalizeRootDir(projectDir);
   const { safeRel, fullPath } = resolveSafePath(rootDir, relativePath);
   const content = await fs.readFile(fullPath, 'utf8');
-  return { path: safeRel, content };
+  return {
+    path: safeRel,
+    name: path.posix.basename(safeRel),
+    content: content ?? '',
+    language: detectLanguage(safeRel),
+  };
 }
 
 export async function writeWorkspaceFile(
