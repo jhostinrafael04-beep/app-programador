@@ -1,30 +1,39 @@
 import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import {
   VAULT_FILES,
   appendHistory,
   appendMessage,
   ensureAgentesFile,
   ensureAutoWorkspaceVault,
+  generateTotpSetup,
   getVaultFileSummaries,
+  initializeVault,
   isValidVaultFile,
   isVaultInitialized,
   readDecryptedFile,
   readRawEnvelope,
   rotateVaultKeys,
+  unlockVault,
+  updateIdentityProfile,
+  verifyTotpCode,
   writeEncryptedFile,
   type IdentityData,
   type PermissionMatrix,
-  type SavedAgent,
-  type SavedAutomation,
   type VaultConfig,
   type VaultFileName,
+  type SavedAgent,
+  type SavedAutomation,
 } from './server/cryptoVault.ts';
 import {
+  checkUnlockRateLimit,
   createSession,
   destroySession,
+  recordUnlockAttempt,
   requireVaultSession,
   updateSessionKeys,
   type AuthedRequest,
@@ -38,6 +47,7 @@ import {
   runCliAssistant,
   suggestArchitecture,
 } from './server/gemini.ts';
+import { buildEncryptedVaultZip, buildWindowsExeKitZip } from './server/exePackager.ts';
 import {
   buildWorkspaceExe,
   readWorkspaceFile,
@@ -47,13 +57,93 @@ import {
   writeWorkspaceFile,
 } from './server/workspace.ts';
 
+if (process.env.PANAL_DATA_DIR) {
+  const dataEnvPath = path.join(path.resolve(process.env.PANAL_DATA_DIR), '.env');
+  if (fs.existsSync(dataEnvPath)) {
+    dotenv.config({ path: dataEnvPath, override: false });
+  }
+}
+
 const PORT = Number(process.env.PORT || 3001);
 const isProduction = process.env.NODE_ENV === 'production';
+
+function pickProjectDir(body: Record<string, unknown> | undefined): string {
+  const candidates = [
+    body?.projectDir,
+    body?.dirPath,
+    body?.folderPath,
+    body?.targetDir,
+    body?.dir,
+    body?.path,
+  ];
+  for (const value of candidates) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') {
+        return trimmed;
+      }
+    }
+  }
+  return '';
+}
+
+function pickRelativeFilePath(body: Record<string, unknown> | undefined): string {
+  const candidates = [body?.filePath, body?.relativePath, body?.file, body?.path];
+  for (const value of candidates) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') {
+        return trimmed;
+      }
+    }
+  }
+  return '';
+}
+
+function pickWindowsFolder(): Promise<string | null> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve, reject) => {
+    const script = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      "$dialog.Description = 'Selecciona la carpeta del proyecto';",
+      '$dialog.ShowNewFolderButton = $true;',
+      'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
+      '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      '  Write-Output $dialog.SelectedPath;',
+      '}',
+    ].join(' ');
+
+    const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
+      windowsHide: false,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && stderr.trim()) {
+        reject(new Error(stderr.trim()));
+        return;
+      }
+      const selected = stdout.trim();
+      resolve(selected || null);
+    });
+  });
+}
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -62,7 +152,7 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'app-programacion' });
+    res.json({ ok: true, service: 'app-programador' });
   });
 
   app.get('/api/vault/status', (_req, res) => {
@@ -99,7 +189,168 @@ async function startServer() {
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Error conectando con .panal/.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error abriendo el núcleo Panalcore.' });
+    }
+  });
+
+  app.put('/api/vault/identity', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().slice(0, 100) : undefined;
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().slice(0, 120) : undefined;
+      const organization = typeof req.body?.organization === 'string' ? req.body.organization.trim().slice(0, 100) : undefined;
+      const updated = updateIdentityProfile(session.masterKey, session.salt, { fullName, email, organization });
+      session.userName = updated.fullName;
+      session.email = updated.email;
+      appendHistory(session.masterKey, session.salt, {
+        action: 'identity.updated',
+        actor: updated.fullName,
+        category: 'security',
+        detail: 'Perfil de identidad actualizado y recifrado en .panal/identidad.dat.',
+      });
+      res.json({
+        fullName: updated.fullName,
+        email: updated.email,
+        organization: updated.organization,
+        role: updated.role,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error actualizando identidad.dat.' });
+    }
+  });
+
+  app.post('/api/vault/setup/totp', async (req, res) => {
+    try {
+      if (isVaultInitialized()) {
+        res.status(409).json({ error: 'La bóveda .panal ya está inicializada.' });
+        return;
+      }
+      const email = typeof req.body?.email === 'string' && req.body.email.trim()
+        ? req.body.email.trim().slice(0, 120)
+        : 'arquitecto@panal.local';
+      const setup = await generateTotpSetup(email);
+      res.json(setup);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando MFA TOTP.' });
+    }
+  });
+
+  app.post('/api/vault/setup', (req, res) => {
+    try {
+      if (isVaultInitialized()) {
+        res.status(409).json({ error: 'La bóveda .panal ya está inicializada.' });
+        return;
+      }
+
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const organization = typeof req.body?.organization === 'string' ? req.body.organization.trim() : 'Panalcore';
+      const masterPassword = typeof req.body?.masterPassword === 'string' ? req.body.masterPassword : '';
+      const totpSecretBase32 = typeof req.body?.totpSecretBase32 === 'string' ? req.body.totpSecretBase32.trim() : '';
+      const totpCode = typeof req.body?.totpCode === 'string' ? req.body.totpCode.trim() : '';
+
+      if (fullName.length < 2) {
+        res.status(400).json({ error: 'Ingresa tu nombre completo (mínimo 2 caracteres).' });
+        return;
+      }
+      if (!email.includes('@')) {
+        res.status(400).json({ error: 'Ingresa un correo electrónico válido.' });
+        return;
+      }
+      if (masterPassword.length < 10) {
+        res.status(400).json({ error: 'La contraseña maestra debe tener al menos 10 caracteres.' });
+        return;
+      }
+      if (!totpSecretBase32 || !verifyTotpCode(totpSecretBase32, totpCode)) {
+        res.status(400).json({ error: 'El código de 6 dígitos de autenticación multifactor (MFA) no es válido.' });
+        return;
+      }
+
+      const { recoveryCodes, masterKey, salt } = initializeVault({
+        fullName,
+        email,
+        organization,
+        masterPassword,
+        totpSecretBase32,
+      });
+
+      const session = createSession({
+        masterKey,
+        salt,
+        userName: fullName,
+        email,
+        role: 'architect',
+      });
+      masterKey.fill(0);
+      salt.fill(0);
+
+      res.status(201).json({
+        token: session.token,
+        user: { fullName, email, role: 'architect', organization },
+        recoveryCodes,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error inicializando la bóveda .panal.' });
+    }
+  });
+
+  app.post('/api/vault/unlock', (req, res) => {
+    const clientKey = req.ip || 'local';
+    const limit = checkUnlockRateLimit(clientKey);
+    if (!limit.allowed) {
+      res.status(429).json({
+        error: `Demasiados intentos fallidos. Espera ${limit.retryAfterSec} segundos antes de reintentar.`,
+      });
+      return;
+    }
+
+    try {
+      const masterPassword = typeof req.body?.masterPassword === 'string' ? req.body.masterPassword : '';
+      const mfaCode = typeof req.body?.mfaCode === 'string' ? req.body.mfaCode.trim() : '';
+
+      if (!masterPassword || !mfaCode) {
+        res.status(400).json({ error: 'Se requiere contraseña maestra y código MFA de 6 dígitos.' });
+        return;
+      }
+
+      const { masterKey, salt, identity, usedRecoveryCode } = unlockVault({ masterPassword, mfaCode });
+      recordUnlockAttempt(clientKey, true);
+      ensureAgentesFile(masterKey, salt);
+
+      appendHistory(masterKey, salt, {
+        action: usedRecoveryCode ? 'vault.unlocked_recovery' : 'vault.unlocked_mfa',
+        actor: identity.fullName,
+        category: 'security',
+        detail: usedRecoveryCode
+          ? 'Acceso autorizado usando un código de recuperación MFA de un solo uso.'
+          : 'Acceso autorizado con contraseña maestra y verificación TOTP MFA.',
+      });
+
+      const session = createSession({
+        masterKey,
+        salt,
+        userName: identity.fullName,
+        email: identity.email,
+        role: identity.role,
+      });
+      masterKey.fill(0);
+      salt.fill(0);
+
+      res.json({
+        token: session.token,
+        usedRecoveryCode,
+        user: {
+          fullName: identity.fullName,
+          email: identity.email,
+          role: identity.role,
+          organization: identity.organization,
+        },
+      });
+    } catch (err) {
+      recordUnlockAttempt(clientKey, false);
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Credenciales o código MFA inválidos.',
+      });
     }
   });
 
@@ -174,9 +425,54 @@ async function startServer() {
         };
       }
 
-      res.json({ name: fileName, envelope, decrypted: safeData });
+      res.json({
+        name: fileName,
+        envelope,
+        decrypted: safeData,
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error descifrando archivo.' });
+    }
+  });
+
+  app.put('/api/vault/permissions', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const current = readDecryptedFile<PermissionMatrix>('permisos.dat', session.masterKey);
+      const incoming = req.body?.scopes;
+      if (!incoming || typeof incoming !== 'object') {
+        res.status(400).json({ error: 'Matriz de permisos inválida.' });
+        return;
+      }
+
+      const updated: PermissionMatrix = {
+        ...current,
+        updatedAt: new Date().toISOString(),
+        scopes: {
+          vaultRead: Boolean(incoming.vaultRead ?? current.scopes.vaultRead),
+          vaultWrite: Boolean(incoming.vaultWrite ?? current.scopes.vaultWrite),
+          keyRotation: Boolean(incoming.keyRotation ?? current.scopes.keyRotation),
+          agentExecution: Boolean(incoming.agentExecution ?? current.scopes.agentExecution),
+          automationRun: Boolean(incoming.automationRun ?? current.scopes.automationRun),
+          codeOptimization: Boolean(incoming.codeOptimization ?? current.scopes.codeOptimization),
+          docGeneration: Boolean(incoming.docGeneration ?? current.scopes.docGeneration),
+          exePackaging: Boolean(incoming.exePackaging ?? current.scopes.exePackaging),
+          exportBackup: Boolean(incoming.exportBackup ?? current.scopes.exportBackup),
+        },
+      };
+
+      const env = readRawEnvelope('permisos.dat');
+      writeEncryptedFile('permisos.dat', updated, session.masterKey, session.salt, env.keyVersion);
+      appendHistory(session.masterKey, session.salt, {
+        action: 'permissions.updated',
+        actor: session.userName,
+        category: 'security',
+        detail: 'Se actualizaron los permisos granulares en .panal/permisos.dat.',
+      });
+
+      res.json(updated);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error actualizando permisos.' });
     }
   });
 
@@ -190,7 +486,7 @@ async function startServer() {
         return;
       }
       const message = appendMessage(session.masterKey, session.salt, {
-        sender: 'app-programacion',
+        sender: session.userName,
         channel: 'usuario',
         subject: subject.slice(0, 140),
         body: body.slice(0, 4000),
@@ -282,6 +578,163 @@ async function startServer() {
     };
   }
 
+  app.post('/api/workspace/pick-folder', requireVaultSession, async (_req: AuthedRequest, res) => {
+    try {
+      const selected = await pickWindowsFolder();
+      if (!selected) {
+        res.json({ canceled: true, projectDir: '', dirPath: '', path: '' });
+        return;
+      }
+      res.json({ canceled: false, projectDir: selected, dirPath: selected, path: selected });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'No se pudo abrir el selector de carpetas.' });
+    }
+  });
+
+  app.post('/api/workspace/open', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const projectDir = pickProjectDir(req.body);
+      if (!projectDir) {
+        res.status(400).json({ error: 'Debes indicar o elegir la ruta de una carpeta de proyecto válida.' });
+        return;
+      }
+      const scan = scanWorkspaceProject(projectDir);
+      res.json(scan);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo abrir la carpeta del proyecto.' });
+    }
+  });
+
+  app.post('/api/workspace/materialize', requireVaultSession, requireScope('codeOptimization', 'Escribir proyecto en disco'), (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const projectDir = pickProjectDir(req.body);
+      if (!projectDir) {
+        res.status(400).json({ error: 'Debes elegir una carpeta de destino antes de crear los archivos en disco.' });
+        return;
+      }
+      const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+      const files = rawFiles
+        .filter((f: unknown): f is { path: string; content: string } => Boolean(f && typeof f === 'object'))
+        .map((f: { path?: unknown; content?: unknown }) => ({
+          path: typeof f.path === 'string' ? f.path : '',
+          content: typeof f.content === 'string' ? f.content : String(f.content ?? ''),
+        }))
+        .filter((f: { path: string }) => f.path.trim().length > 0);
+
+      if (files.length === 0) {
+        res.status(400).json({ error: 'No hay archivos generados para escribir en disco.' });
+        return;
+      }
+
+      const written = writeGeneratedProjectToDisk(projectDir, files);
+      const scan = scanWorkspaceProject(written.projectDir);
+
+      appendHistory(session.masterKey, session.salt, {
+        action: 'workspace.materialized',
+        actor: session.userName,
+        category: 'code',
+        detail: `${written.count} archivos creados en disco en "${written.projectDir}".`,
+      });
+
+      res.json({ ...written, scan });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error escribiendo proyecto en disco.' });
+    }
+  });
+
+  app.post('/api/workspace/file/read', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const projectDir = pickProjectDir(req.body);
+      const relativePath = pickRelativeFilePath(req.body);
+      if (!projectDir || !relativePath) {
+        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
+        return;
+      }
+      res.json(readWorkspaceFile(projectDir, relativePath));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error leyendo archivo.' });
+    }
+  });
+
+  app.post('/api/workspace/file', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const projectDir = pickProjectDir(req.body);
+      const relativePath = pickRelativeFilePath(req.body);
+      if (!projectDir || !relativePath) {
+        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
+        return;
+      }
+      if (typeof req.body?.content === 'string') {
+        res.json(writeWorkspaceFile(projectDir, relativePath, req.body.content));
+      } else {
+        res.json(readWorkspaceFile(projectDir, relativePath));
+      }
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error procesando archivo.' });
+    }
+  });
+
+  app.put('/api/workspace/file', requireVaultSession, (req: AuthedRequest, res) => {
+    try {
+      const projectDir = pickProjectDir(req.body);
+      const relativePath = pickRelativeFilePath(req.body);
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (!projectDir || !relativePath) {
+        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
+        return;
+      }
+      res.json(writeWorkspaceFile(projectDir, relativePath, content));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error guardando archivo.' });
+    }
+  });
+
+  app.post('/api/workspace/run-check', requireVaultSession, async (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const projectDir = pickProjectDir(req.body);
+      const checkId = typeof req.body?.checkId === 'string' ? req.body.checkId.trim() : '';
+      if (!projectDir || !checkId) {
+        res.status(400).json({ error: 'Indica la carpeta del proyecto y la verificación a ejecutar.' });
+        return;
+      }
+
+      const result = await runWorkspaceCheck(projectDir, checkId);
+      appendHistory(session.masterKey, session.salt, {
+        action: result.ok ? 'workspace.check_passed' : 'workspace.check_failed',
+        actor: session.userName,
+        category: 'code',
+        detail: `${result.command} (${result.ok ? 'OK' : `exit ${result.exitCode}`}) en ${projectDir}`,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error ejecutando verificación.' });
+    }
+  });
+
+  app.post('/api/workspace/build-exe', requireVaultSession, requireScope('exePackaging', 'Empaquetar para Windows (.exe)'), async (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const projectDir = pickProjectDir(req.body);
+      if (!projectDir) {
+        res.status(400).json({ error: 'Debes indicar la carpeta del proyecto para compilar .exe.' });
+        return;
+      }
+
+      const result = await buildWorkspaceExe(projectDir);
+      appendHistory(session.masterKey, session.salt, {
+        action: result.ok ? 'workspace.exe_built' : 'workspace.exe_failed',
+        actor: session.userName,
+        category: 'export',
+        detail: `Compilación .exe en "${projectDir}": ${result.ok ? 'exitosa' : `error ${result.exitCode}`}.`,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Error compilando .exe.' });
+    }
+  });
+
   app.post('/api/ai/generate-app', requireVaultSession, requireScope('codeOptimization', 'Optimizar código / generar apps'), async (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
@@ -293,10 +746,10 @@ async function startServer() {
         return;
       }
 
-      const result = await generateAppBlueprint(prompt, stack, folderStructure, 'high');
+      const result = await generateAppBlueprint(prompt, stack, 'high', folderStructure);
       appendHistory(session.masterKey, session.salt, {
         action: 'app.generated',
-        actor: 'app-programacion',
+        actor: session.userName,
         category: 'code',
         detail: `Aplicación "${result.appName}" generada con ${result.files.length} archivos.`,
       });
@@ -320,7 +773,7 @@ async function startServer() {
       const result = await optimizeCode(code, language, focus, 'medium');
       appendHistory(session.masterKey, session.salt, {
         action: 'code.optimized',
-        actor: 'app-programacion',
+        actor: session.userName,
         category: 'code',
         detail: `Optimización en ${language}: ${result.complexityBefore} → ${result.complexityAfter}.`,
       });
@@ -335,7 +788,7 @@ async function startServer() {
       const session = req.vaultSession!;
       const code = typeof req.body?.code === 'string' ? req.body.code : '';
       const docType = typeof req.body?.docType === 'string' ? req.body.docType : 'README + API Reference';
-      const projectName = typeof req.body?.projectName === 'string' ? req.body.projectName : 'Proyecto';
+      const projectName = typeof req.body?.projectName === 'string' ? req.body.projectName : 'Panal Module';
       if (!code.trim()) {
         res.status(400).json({ error: 'Incluye código o especificación para documentar.' });
         return;
@@ -344,7 +797,7 @@ async function startServer() {
       const markdown = await generateDocumentation(code, docType, projectName, 'medium');
       appendHistory(session.masterKey, session.salt, {
         action: 'docs.generated',
-        actor: 'app-programacion',
+        actor: session.userName,
         category: 'docs',
         detail: `Documentación (${docType}) generada para "${projectName}".`,
       });
@@ -367,7 +820,7 @@ async function startServer() {
       const markdown = await suggestArchitecture(problem, constraints, 'high');
       appendHistory(session.masterKey, session.salt, {
         action: 'architecture.advised',
-        actor: 'app-programacion',
+        actor: session.userName,
         category: 'architecture',
         detail: `Consultoría de arquitectura generada: "${problem.slice(0, 90)}".`,
       });
@@ -441,7 +894,7 @@ async function startServer() {
       if (stepIndex === 0) {
         appendHistory(session.masterKey, session.salt, {
           action: 'automation.started',
-          actor: 'app-programacion',
+          actor: session.userName,
           category: 'automation',
           detail: `Inicio de automatización "${workflowName}".`,
         });
@@ -449,7 +902,7 @@ async function startServer() {
 
       res.json({ output });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando automatización.' });
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando paso de automatización.' });
     }
   });
 
@@ -466,7 +919,7 @@ async function startServer() {
       const output = await runCliAssistant(command, contextCode);
       appendHistory(session.masterKey, session.salt, {
         action: 'cli.executed',
-        actor: 'app-programacion',
+        actor: session.userName,
         category: 'cli',
         detail: command.slice(0, 140),
       });
@@ -476,116 +929,39 @@ async function startServer() {
     }
   });
 
-  // --- Carpetas locales, materializar proyectos, pruebas reales y compilar .exe ---
-  app.post('/api/workspace/open', requireVaultSession, (req: AuthedRequest, res) => {
+  app.get('/api/export/panal-zip', requireVaultSession, requireScope('exportBackup', 'Exportar respaldo .panal'), async (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
-      const rawPath =
-        typeof req.body?.rootPath === 'string' && req.body.rootPath.trim()
-          ? req.body.rootPath.trim()
-          : process.cwd();
-      const scanned = scanWorkspaceProject(rawPath);
+      const buffer = await buildEncryptedVaultZip();
       appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.opened',
-        actor: 'app-programacion',
-        category: 'code',
-        detail: `Carpeta abierta: ${scanned.projectName} (${scanned.files.length} archivos).`,
-      });
-      res.json(scanned);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo abrir la carpeta.' });
-    }
-  });
-
-  app.post('/api/workspace/materialize', requireVaultSession, requireScope('vaultWrite', 'Crear proyecto en disco'), (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const baseDir = typeof req.body?.baseDir === 'string' ? req.body.baseDir.trim() : '';
-      const projectName = typeof req.body?.projectName === 'string' ? req.body.projectName.trim() : 'proyecto-panal';
-      const files = Array.isArray(req.body?.files) ? req.body.files : [];
-      if (!baseDir || files.length === 0) {
-        res.status(400).json({ error: 'Indica la carpeta destino y los archivos a crear.' });
-        return;
-      }
-
-      const scanned = writeGeneratedProjectToDisk(baseDir, projectName, files);
-      appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.materialized',
-        actor: 'app-programacion',
-        category: 'code',
-        detail: `Proyecto "${scanned.projectName}" creado en disco (${scanned.files.length} archivos).`,
-      });
-      res.json(scanned);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo crear el proyecto en disco.' });
-    }
-  });
-
-  app.get('/api/workspace/file', requireVaultSession, (req, res) => {
-    try {
-      const rootPath = typeof req.query.root === 'string' ? req.query.root : '';
-      const filePath = typeof req.query.path === 'string' ? req.query.path : '';
-      res.json(readWorkspaceFile(rootPath, filePath));
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo leer el archivo.' });
-    }
-  });
-
-  app.put('/api/workspace/file', requireVaultSession, requireScope('vaultWrite', 'Guardar archivo en disco'), (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath : '';
-      const filePath = typeof req.body?.path === 'string' ? req.body.path : '';
-      const content = typeof req.body?.content === 'string' ? req.body.content : '';
-      if (content.length > 500000) {
-        res.status(400).json({ error: 'El archivo supera el tamaño permitido.' });
-        return;
-      }
-      const saved = writeWorkspaceFile(rootPath, filePath, content);
-      appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.file_saved',
-        actor: 'app-programacion',
-        category: 'code',
-        detail: `Archivo guardado en disco: ${saved.path} (${saved.sizeBytes} B).`,
-      });
-      res.json(saved);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo guardar el archivo.' });
-    }
-  });
-
-  app.post('/api/workspace/run-check', requireVaultSession, requireScope('automationRun', 'Ejecutar pruebas locales'), async (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath : '';
-      const checkId = typeof req.body?.checkId === 'string' ? req.body.checkId : '';
-      const result = await runWorkspaceCheck(rootPath, checkId);
-      appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.check_run',
-        actor: 'app-programacion',
-        category: 'code',
-        detail: `${result.commandText}: ${result.passed ? 'OK' : `FALLO (${result.exitCode})`} en ${result.durationMs}ms.`,
-      });
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo ejecutar la prueba.' });
-    }
-  });
-
-  app.post('/api/workspace/build-exe', requireVaultSession, requireScope('exePackaging', 'Compilar proyecto a .exe'), async (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath : '';
-      const result = await buildWorkspaceExe(rootPath);
-      appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.exe_built',
-        actor: 'app-programacion',
+        action: 'export.panal_backup',
+        actor: session.userName,
         category: 'export',
-        detail: `${result.commandText}: ${result.passed ? 'OK' : `FALLO (${result.exitCode})`}`,
+        detail: 'Respaldo ZIP cifrado de .panal descargado.',
       });
-      res.json(result);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="panalcore-boveda-cifrada.zip"');
+      res.send(buffer);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo compilar el .exe.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error exportando bóveda .panal.' });
+    }
+  });
+
+  app.get('/api/export/windows-exe-kit', requireVaultSession, requireScope('exePackaging', 'Empaquetar para Windows (.exe)'), async (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const buffer = await buildWindowsExeKitZip();
+      appendHistory(session.masterKey, session.salt, {
+        action: 'export.windows_exe_kit',
+        actor: session.userName,
+        category: 'export',
+        detail: 'Kit de compilación Windows Electron (.exe) descargado.',
+      });
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="panalcore-windows-exe-kit.zip"');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando paquete Windows .exe.' });
     }
   });
 
@@ -609,11 +985,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`app-programacion running on http://0.0.0.0:${PORT}`);
+    console.log(`app-programador running on http://0.0.0.0:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start app-programacion server:', err);
+  console.error('Failed to start app-programador server:', err);
   process.exit(1);
 });
