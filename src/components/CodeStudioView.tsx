@@ -134,7 +134,7 @@ export function CodeStudioView({
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
   const lastAutoOptimizedRef = useRef<string>('');
 
-  // Generador + Estructura derecha + Materializar en disco
+  // Generador + Carpeta destino arriba + Estructura derecha
   const [appPrompt, setAppPrompt] = useState('');
   const [stack, setStack] = useState('TypeScript + React + Node.js');
   const [folderStructure, setFolderStructure] = useState('');
@@ -427,6 +427,33 @@ export function CodeStudioView({
     setNewEntryName('');
   };
 
+  const materializeToFolder = useCallback(
+    async (app: GeneratedAppResult, baseDir: string) => {
+      setMaterializing(true);
+      setGenError(null);
+      try {
+        const scan = await materializeProjectApi(
+          baseDir,
+          app.appName,
+          app.files.map((f) => ({ path: f.path, content: f.content }))
+        );
+        setCheckResult(null);
+        setLoopStatus(null);
+        await applyScannedWorkspace(scan);
+        setMode('optimizer');
+        setArchiveNotice(
+          `Proyecto creado automáticamente en ${scan.rootPath}. Ya puedes correr las pruebas, el bucle automático y compilar .exe.`
+        );
+        onActivity(`Proyecto "${scan.projectName}" creado en disco.`);
+      } catch (err) {
+        setGenError(err instanceof Error ? err.message : 'No se pudo crear la carpeta del proyecto.');
+      } finally {
+        setMaterializing(false);
+      }
+    },
+    [applyScannedWorkspace, onActivity]
+  );
+
   const handleGenerateApp = async () => {
     if (!appPrompt.trim()) {
       setGenError('Describe qué aplicación quieres construir.');
@@ -440,6 +467,10 @@ export function CodeStudioView({
       setGeneratedApp(result);
       setSelectedFileIdx(0);
       onActivity(`Aplicación "${result.appName}" generada (${result.files.length} archivos).`);
+
+      if (targetParentDir.trim()) {
+        await materializeToFolder(result, targetParentDir.trim());
+      }
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'No se pudo generar la aplicación.');
     } finally {
@@ -453,28 +484,7 @@ export function CodeStudioView({
       setGenError('Elige primero en qué carpeta de tu PC crear el proyecto.');
       return;
     }
-    setMaterializing(true);
-    setGenError(null);
-    setArchiveNotice(null);
-    try {
-      const scan = await materializeProjectApi(
-        targetParentDir.trim(),
-        generatedApp.appName,
-        generatedApp.files.map((f) => ({ path: f.path, content: f.content }))
-      );
-      setCheckResult(null);
-      setLoopStatus(null);
-      await applyScannedWorkspace(scan);
-      setMode('optimizer');
-      setArchiveNotice(
-        `Proyecto creado en ${scan.rootPath}. Ya puedes correr las pruebas, el bucle automático y compilar .exe.`
-      );
-      onActivity(`Proyecto "${scan.projectName}" creado en disco.`);
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : 'No se pudo crear la carpeta del proyecto.');
-    } finally {
-      setMaterializing(false);
-    }
+    await materializeToFolder(generatedApp, targetParentDir.trim());
   };
 
   const handleDownloadProjectZip = async () => {
@@ -642,7 +652,6 @@ export function CodeStudioView({
 
       {mode === 'optimizer' ? (
         <div className="space-y-4">
-          {/* Barra de carpeta local, pruebas y compilación .exe */}
           <div className="rounded-xl border border-white/10 bg-[#11161D] p-4 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <button
@@ -1105,6 +1114,25 @@ export function CodeStudioView({
               ))}
             </div>
 
+            {/* BARRA SUPERIOR: Carpeta destino en tu PC antes de generar */}
+            <div className="rounded-lg bg-[#0B0F14] border border-white/10 p-3 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handlePickTargetParentDir}
+                className="h-9 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/35 text-xs font-semibold text-[#BAE6FD] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>Elegir carpeta</span>
+              </button>
+              <input
+                type="text"
+                value={targetParentDir}
+                onChange={(e) => setTargetParentDir(e.target.value)}
+                placeholder="Dónde guardar el proyecto en tu PC (ej: C:\Proyectos). Si la llenas, se guarda solo al terminar."
+                className="flex-1 min-w-[240px] h-9 px-3 rounded-lg bg-[#11161D] border border-white/10 font-mono text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
               {/* LADO IZQUIERDO: Idea y stack */}
               <div className="lg:col-span-7 flex flex-col justify-between gap-3">
@@ -1135,11 +1163,19 @@ export function CodeStudioView({
                   <button
                     type="button"
                     onClick={handleGenerateApp}
-                    disabled={generating}
+                    disabled={generating || materializing}
                     className="h-10 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-55 text-[#0A0E14] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Sparkles className="w-4 h-4" />
-                    <span>{generating ? 'Generando...' : 'Generar aplicación'}</span>
+                    <span>
+                      {materializing
+                        ? 'Guardando en disco...'
+                        : generating
+                          ? 'Generando...'
+                          : targetParentDir.trim()
+                            ? 'Generar y crear en disco'
+                            : 'Generar aplicación'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1218,21 +1254,6 @@ export function CodeStudioView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handlePickTargetParentDir}
-                    className="h-9 px-3 rounded-lg border border-white/12 bg-[#0B0F14] hover:bg-white/[0.06] text-xs text-[#CBD5E1] inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
-                    <span>Elegir carpeta</span>
-                  </button>
-                  <input
-                    type="text"
-                    value={targetParentDir}
-                    onChange={(e) => setTargetParentDir(e.target.value)}
-                    placeholder="Ruta ej: C:\Proyectos"
-                    className="h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/12 font-mono text-xs text-[#E6EDF3] w-48 focus:outline-none focus:border-[#38BDF8]"
-                  />
                   <button
                     type="button"
                     onClick={handleCreateProjectInFolder}
@@ -1339,7 +1360,8 @@ export function CodeStudioView({
             <div className="py-16 text-center rounded-xl border border-dashed border-white/12">
               <FileCode2 className="w-8 h-8 text-[#475569] mx-auto mb-3" />
               <p className="text-sm text-[#94A3B8]">
-                Describe tu app a la izquierda, define sus carpetas a la derecha, créala directo en tu PC, pruébala en bucle y compílala a <code className="font-mono text-[#BAE6FD]">.exe</code>.
+                Elige arriba la carpeta de tu PC, describe tu app a la izquierda, arma las subcarpetas a la derecha y pulsa{' '}
+                <strong className="text-[#E6EDF3]">Generar y crear en disco</strong>.
               </p>
             </div>
           )}
