@@ -9,7 +9,6 @@ import {
   Copy,
   Download,
   FileCode2,
-  FilePlus2,
   FileText,
   FolderArchive,
   FolderOpen,
@@ -57,69 +56,72 @@ interface CodeStudioViewProps {
   onActivity: (msg: string) => void;
 }
 
-interface GenerationProgressState {
+interface ProgressState {
+  step: number;
+  total: number;
   percent: number;
-  stage: string;
+  label: string;
   detail: string;
-  elapsedSec: number;
 }
 
-const LANGUAGES = ['typescript', 'javascript', 'python', 'rust', 'go', 'sql', 'csharp'];
-const WORKSPACE_DIR_KEY = 'panal_workspace_dir';
+const LANGUAGES = ['typescript', 'javascript', 'python', 'yaml', 'json', 'rust', 'go', 'sql', 'csharp', 'text'];
 
 const APP_PRESETS = [
   {
     label: 'Guardián Python (.panal)',
     stack: 'Python + psutil + PyYAML + cryptography + pytest',
     prompt:
-      'Crea una aplicación guardián modular en Python con monitoreo de procesos y CPU, diagnóstico automático, lectura/escritura cifrada compatible con la carpeta .panal/, configuración YAML, logs rotativos y pruebas unitarias en pytest.',
+      'Guardián del sistema para Panalcore con monitoreo en segundo plano, icono en bandeja de sistema con pystray y Pillow, lectura/validación de configuración YAML, archivo de log y pruebas unitarias con pytest.',
     structure: [
       'Core/Guardian.py',
+      'Core/identidad.py',
       'Core/Permisos.py',
       'monitor/cpu.py',
-      'diagnostico/reparador.py',
-      'Logs/.gitkeep',
       'configuracion/Guardian.yml',
-      '.panal/.gitkeep',
       'tests/test_guardian.py',
       'requirements.txt',
-      'pyproject.toml',
-    ].join('\n'),
+    ],
   },
   {
     label: 'API REST + Clean Arch',
     stack: 'TypeScript + Express + Zod',
     prompt:
       'API REST modular siguiendo Clean Architecture con validación estricta, manejo centralizado de errores, limitador de tasa y pruebas unitarias.',
-    structure: '',
+    structure: [
+      'src/index.ts',
+      'src/routes/health.ts',
+      'src/services/taskService.ts',
+      'tests/health.test.ts',
+      'package.json',
+    ],
+  },
+  {
+    label: 'Motor de colas resiliente',
+    stack: 'TypeScript + Node.js',
+    prompt:
+      'Servicio de colas de tareas distribuidas con reintentos exponenciales, idempotencia, dead-letter queue y observabilidad estructurada.',
+    structure: [
+      'src/queue.ts',
+      'src/worker.ts',
+      'src/retryPolicy.ts',
+      'tests/queue.test.ts',
+      'package.json',
+    ],
   },
   {
     label: 'CLI de automatización',
-    stack: 'Node.js + TypeScript',
+    stack: 'Python + pytest',
     prompt:
-      'Herramienta CLI extensible con subcomandos, validación de argumentos, salida coloreada y pruebas de integración.',
-    structure: '',
+      'Herramienta CLI extensible con subcomandos, validación de argumentos, salida limpia y pruebas automáticas.',
+    structure: [
+      'main.py',
+      'cli/commands.py',
+      'cli/runner.py',
+      'tests/test_cli.py',
+      'requirements.txt',
+    ],
   },
 ];
-
-function inferLanguageFromPath(filePath: string): string {
-  const lower = filePath.toLowerCase();
-  if (lower.endsWith('.py')) return 'python';
-  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript';
-  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.cjs') || lower.endsWith('.mjs')) return 'javascript';
-  if (lower.endsWith('.rs')) return 'rust';
-  if (lower.endsWith('.go')) return 'go';
-  if (lower.endsWith('.sql')) return 'sql';
-  if (lower.endsWith('.cs')) return 'csharp';
-  return 'typescript';
-}
-
-function getInitialWorkspaceDir(): string {
-  if (typeof window === 'undefined') return '';
-  const stored = window.localStorage.getItem(WORKSPACE_DIR_KEY) ?? '';
-  if (!stored || stored === 'undefined' || stored === 'null') return '';
-  return stored;
-}
 
 export function CodeStudioView({
   activeCode,
@@ -133,23 +135,23 @@ export function CodeStudioView({
 }: CodeStudioViewProps) {
   const [mode, setMode] = useState<'optimizer' | 'generator'>('optimizer');
 
-  // Local workspace state
-  const [projectDir, setProjectDir] = useState<string>(getInitialWorkspaceDir);
+  // Local Workspace state
+  const [workspaceDirInput, setWorkspaceDirInput] = useState('');
   const [workspace, setWorkspace] = useState<WorkspaceScanResult | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [activeWorkspaceFile, setActiveWorkspaceFile] = useState<string | null>(null);
   const [fileFilter, setFileFilter] = useState('');
-  const [workspaceDirty, setWorkspaceDirty] = useState(false);
-  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
-  // Check runner, auto-loop & .exe builder
+  // Checks, Auto-fix loop & Exe compilation
   const [runningCheckId, setRunningCheckId] = useState<string | null>(null);
   const [checkResult, setCheckResult] = useState<WorkspaceCheckResult | null>(null);
   const [autoFixing, setAutoFixing] = useState(false);
-  const [autoLoopStatus, setAutoLoopStatus] = useState<string | null>(null);
+  const [autoFixStatus, setAutoFixStatus] = useState<string | null>(null);
   const [buildingExe, setBuildingExe] = useState(false);
-  const [exeResult, setExeResult] = useState<WorkspaceExeBuildResult | null>(null);
+  const [exeBuildResult, setExeBuildResult] = useState<WorkspaceExeBuildResult | null>(null);
 
   // Optimizer state
   const [focus, setFocus] = useState('Rendimiento algorítmico, seguridad y mantenibilidad');
@@ -157,6 +159,8 @@ export function CodeStudioView({
   const [outputView, setOutputView] = useState<'code' | 'diff'>('code');
   const [showDiagnostics, setShowDiagnostics] = useState(true);
   const [optimizing, setOptimizing] = useState(false);
+  const [optProgress, setOptProgress] = useState<ProgressState | null>(null);
+  const [optElapsedSec, setOptElapsedSec] = useState(0);
   const [optResult, setOptResult] = useState<CodeOptimizationResult | null>(null);
   const [optError, setOptError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -164,37 +168,91 @@ export function CodeStudioView({
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
   const lastAutoOptimizedRef = useRef<string>('');
 
-  // Generator state + folder structure builder + progress bar
+  // Generator state
+  const [targetGenDir, setTargetGenDir] = useState('');
   const [appPrompt, setAppPrompt] = useState('');
-  const [stack, setStack] = useState('TypeScript + React + Node.js');
-  const [folderStructure, setFolderStructure] = useState('');
-  const [builderFolder, setBuilderFolder] = useState('Core');
-  const [builderItem, setBuilderItem] = useState('');
+  const [stack, setStack] = useState('Python + psutil + PyYAML + cryptography + pytest');
+  const [folderStructureText, setFolderStructureText] = useState('');
   const [generating, setGenerating] = useState(false);
-  const [genProgress, setGenProgress] = useState<GenerationProgressState | null>(null);
+  const [genProgress, setGenProgress] = useState<ProgressState | null>(null);
+  const [genElapsedSec, setGenElapsedSec] = useState(0);
   const [generatedApp, setGeneratedApp] = useState<GeneratedAppResult | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
   const [zipping, setZipping] = useState(false);
-  const genTimerRef = useRef<number | null>(null);
 
+  // Elapsed timer during optimization
   useEffect(() => {
-    return () => {
-      if (genTimerRef.current !== null) {
-        window.clearInterval(genTimerRef.current);
-      }
-    };
-  }, []);
+    if (!optimizing) {
+      setOptElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setOptElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [optimizing]);
 
+  // Smooth step progression during optimization AI wait
+  useEffect(() => {
+    if (!optimizing) return;
+    const t1 = window.setTimeout(() => {
+      setOptProgress((prev) =>
+        prev && prev.step < 2
+          ? {
+              step: 2,
+              total: 3,
+              percent: 58,
+              label: 'Aplicando mejoras con IA',
+              detail: `Refactorizando ${activeFileName || 'archivo activo'} según tus instrucciones...`,
+            }
+          : prev
+      );
+    }, 900);
+    const t2 = window.setTimeout(() => {
+      setOptProgress((prev) =>
+        prev && prev.percent < 85
+          ? {
+              step: 2,
+              total: 3,
+              percent: 82,
+              label: 'Validando código resultante',
+              detail: 'Generando mejoras técnicas y comparativa línea por línea...',
+            }
+          : prev
+      );
+    }, 4500);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [optimizing, activeFileName]);
+
+  // Elapsed timer during app generation
+  useEffect(() => {
+    if (!generating) {
+      setGenElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setGenElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [generating]);
+
+  // Instant zero-latency local diagnostics while typing
+  const safeActiveCode = typeof activeCode === 'string' ? activeCode : '';
   const metrics = useMemo(
-    () => analyzeCodeLocally(activeCode, activeLanguage),
-    [activeCode, activeLanguage]
+    () => analyzeCodeLocally(safeActiveCode, activeLanguage),
+    [safeActiveCode, activeLanguage]
   );
 
   const diffLines = useMemo(() => {
     if (!optResult) return [];
-    return computeLineDiff(activeCode, optResult.optimizedCode);
-  }, [activeCode, optResult]);
+    return computeLineDiff(safeActiveCode, optResult.optimizedCode);
+  }, [safeActiveCode, optResult]);
 
   const diffStats = useMemo(() => {
     let added = 0;
@@ -206,208 +264,198 @@ export function CodeStudioView({
     return { added, removed };
   }, [diffLines]);
 
-  const persistDir = useCallback((dir: string) => {
-    const clean = dir.trim();
-    if (clean && clean !== 'undefined' && clean !== 'null') {
-      window.localStorage.setItem(WORKSPACE_DIR_KEY, clean);
-    }
-  }, []);
+  const filteredWorkspaceFiles = useMemo(() => {
+    if (!workspace) return [];
+    const q = fileFilter.trim().toLowerCase();
+    if (!q) return workspace.files;
+    return workspace.files.filter((f) => f.path.toLowerCase().includes(q));
+  }, [workspace, fileFilter]);
 
-  const openFileFromWorkspace = useCallback(
-    async (dir: string, relPath: string) => {
-      const data = await readWorkspaceFileApi(dir, relPath);
-      setActiveWorkspaceFile(data.path);
-      onFileNameChange(data.path);
-      onLanguageChange(inferLanguageFromPath(data.path));
-      onCodeChange(data.content);
-      setWorkspaceDirty(false);
+  const loadFileFromWorkspace = useCallback(
+    async (projectDir: string, filePath: string, languageHint?: string) => {
+      const fileData = await readWorkspaceFileApi(projectDir, filePath);
+      const nextContent = typeof fileData.content === 'string' ? fileData.content : '';
+      const nextLang = (fileData.language || languageHint || 'text').toLowerCase();
+      setActiveWorkspaceFile(fileData.path);
+      onFileNameChange(fileData.path);
+      onLanguageChange(nextLang);
+      lastAutoOptimizedRef.current = nextContent;
+      onCodeChange(nextContent);
+      setDirty(false);
       setOptResult(null);
+      setOptError(null);
     },
     [onCodeChange, onFileNameChange, onLanguageChange]
   );
 
-  const loadWorkspace = useCallback(
-    async (targetDir: string) => {
-      const cleanDir = targetDir.trim();
-      if (!cleanDir || cleanDir === 'undefined' || cleanDir === 'null') {
-        setWorkspaceError('Indica o selecciona una ruta de carpeta válida.');
-        return null;
+  const handleLoadWorkspace = useCallback(
+    async (dirToLoad: string) => {
+      const cleaned = (dirToLoad || '').trim();
+      if (!cleaned) {
+        setWorkspaceError('Debes indicar o elegir la ruta de una carpeta de proyecto válida.');
+        return;
       }
-
       setWorkspaceError(null);
-      setWorkspaceLoading(true);
       setCheckResult(null);
-      setExeResult(null);
-      setAutoLoopStatus(null);
+      setExeBuildResult(null);
+      setAutoFixStatus(null);
+      setLoadingWorkspace(true);
       try {
-        const scan = await openWorkspaceApi(cleanDir);
-        setProjectDir(scan.projectDir);
-        persistDir(scan.projectDir);
-        setWorkspace(scan);
+        const scan = await openWorkspaceApi(cleaned);
+        const resolvedDir = scan.projectDir || scan.rootDir || cleaned;
+        setWorkspace({ ...scan, projectDir: resolvedDir });
+        setWorkspaceDirInput(resolvedDir);
+        onActivity(`Proyecto "${scan.projectName || scan.name || resolvedDir}" abierto (${scan.files.length} archivos).`);
+
         if (scan.files.length > 0) {
           const preferred =
-            scan.files.find((f) => !f.path.includes('package-lock') && !f.path.endsWith('.gitkeep')) ??
+            scan.files.find((f) => /(guardian|main|app|index)\.(py|ts|tsx|js|jsx)$/i.test(f.path)) ||
+            scan.files.find((f) => /\.(py|ts|tsx|js|jsx)$/i.test(f.path)) ||
             scan.files[0];
-          await openFileFromWorkspace(scan.projectDir, preferred.path);
+          await loadFileFromWorkspace(resolvedDir, preferred.path, preferred.language);
         } else {
           setActiveWorkspaceFile(null);
         }
-        onActivity(`Proyecto abierto: ${scan.projectName} (${scan.files.length} archivos).`);
-        return scan;
       } catch (err) {
-        setWorkspaceError(err instanceof Error ? err.message : 'No se pudo cargar la carpeta del proyecto.');
-        return null;
+        setWorkspaceError(err instanceof Error ? err.message : 'No se pudo abrir la carpeta.');
       } finally {
-        setWorkspaceLoading(false);
+        setLoadingWorkspace(false);
       }
     },
-    [onActivity, openFileFromWorkspace, persistDir]
+    [loadFileFromWorkspace, onActivity]
   );
 
-  const handlePickFolder = async (autoScan: boolean) => {
+  const handlePickFolder = async (loadIntoEditor: boolean) => {
     setWorkspaceError(null);
-    setGenError(null);
     try {
-      const picked = await pickWorkspaceFolderApi();
-      if (picked.canceled || !picked.projectDir.trim()) return;
-      const cleanDir = picked.projectDir.trim();
-      setProjectDir(cleanDir);
-      persistDir(cleanDir);
-      if (autoScan) {
-        await loadWorkspace(cleanDir);
+      const res = await pickWorkspaceFolderApi();
+      if (res.cancelled || !res.projectDir) return;
+      if (loadIntoEditor) {
+        setWorkspaceDirInput(res.projectDir);
+        await handleLoadWorkspace(res.projectDir);
+      } else {
+        setTargetGenDir(res.projectDir);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'No se pudo abrir el selector de carpetas.';
-      setWorkspaceError(msg);
-      setGenError(msg);
+      if (loadIntoEditor) setWorkspaceError(msg);
+      else setGenError(msg);
     }
   };
 
-  const handleSaveWorkspaceFile = useCallback(async () => {
-    const cleanDir = (workspace?.projectDir || projectDir).trim();
-    if (!cleanDir || !activeWorkspaceFile) return;
+  const handleSaveWorkspaceFile = async () => {
+    if (!workspace || !activeWorkspaceFile) return;
     setSavingFile(true);
     setWorkspaceError(null);
     try {
-      await writeWorkspaceFileApi(cleanDir, activeWorkspaceFile, activeCode);
-      setWorkspaceDirty(false);
+      await writeWorkspaceFileApi(workspace.projectDir, activeWorkspaceFile, safeActiveCode);
+      setDirty(false);
       onActivity(`Guardado en disco: ${activeWorkspaceFile}`);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'No se pudo guardar el archivo.');
     } finally {
       setSavingFile(false);
     }
-  }, [activeCode, activeWorkspaceFile, onActivity, projectDir, workspace?.projectDir]);
+  };
 
   const handleRunCheck = async (checkId: string) => {
-    const cleanDir = (workspace?.projectDir || projectDir).trim();
-    if (!cleanDir) return;
+    if (!workspace) return;
+    if (dirty && activeWorkspaceFile) {
+      await handleSaveWorkspaceFile();
+    }
     setRunningCheckId(checkId);
     setWorkspaceError(null);
-    setExeResult(null);
     try {
-      if (workspaceDirty && activeWorkspaceFile) {
-        await writeWorkspaceFileApi(cleanDir, activeWorkspaceFile, activeCode);
-        setWorkspaceDirty(false);
-      }
-      const res = await runWorkspaceCheckApi(cleanDir, checkId);
+      const res = await runWorkspaceCheckApi(workspace.projectDir, checkId);
       setCheckResult(res);
-      onActivity(`${res.command}: ${res.ok ? 'OK' : `error ${res.exitCode}`}`);
+      onActivity(`${res.command}: ${res.ok ? 'OK' : `Error (${res.exitCode})`}`);
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Error ejecutando la prueba.');
+      setWorkspaceError(err instanceof Error ? err.message : 'No se pudo ejecutar la prueba.');
     } finally {
       setRunningCheckId(null);
     }
   };
 
-  const handleAutoTestAndFixLoop = async () => {
-    const activeScan = workspace;
-    const cleanDir = (activeScan?.projectDir || projectDir).trim();
-    if (!activeScan || !cleanDir || activeScan.checks.length === 0) return;
-
-    const primaryCheck =
-      activeScan.checks.find((c) => c.id === 'pytest') ??
-      activeScan.checks.find((c) => c.id === 'npm:test') ??
-      activeScan.checks.find((c) => c.id === 'npm:typecheck') ??
-      activeScan.checks.find((c) => c.id === 'tsc') ??
-      activeScan.checks[0];
-
+  const handleAutoFixLoop = async () => {
+    if (!workspace || workspace.checks.length === 0) return;
+    const primaryCheck = workspace.checks[0];
     setAutoFixing(true);
     setWorkspaceError(null);
-    setExeResult(null);
+    setAutoFixStatus('Ejecutando pruebas iniciales...');
 
     try {
-      if (workspaceDirty && activeWorkspaceFile) {
-        await writeWorkspaceFileApi(cleanDir, activeWorkspaceFile, activeCode);
-        setWorkspaceDirty(false);
+      if (dirty && activeWorkspaceFile) {
+        await handleSaveWorkspaceFile();
       }
 
-      const maxAttempts = 3;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        setAutoLoopStatus(`Intento ${attempt}/${maxAttempts}: ejecutando ${primaryCheck.label}...`);
-        const res = await runWorkspaceCheckApi(cleanDir, primaryCheck.id);
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        setAutoFixStatus(`Intento ${attempt}/3: ejecutando ${primaryCheck.label}...`);
+        const res = await runWorkspaceCheckApi(workspace.projectDir, primaryCheck.id);
         setCheckResult(res);
 
         if (res.ok) {
-          setAutoLoopStatus(`Pruebas en verde en el intento ${attempt}.`);
-          onActivity(`Bucle automático completado en ${attempt} intento(s).`);
+          setAutoFixStatus(`Pruebas en verde en el intento ${attempt}.`);
+          onActivity(`Bucle automático completado: ${primaryCheck.label} pasó en intento ${attempt}.`);
           return;
         }
 
-        if (attempt === maxAttempts) {
-          setAutoLoopStatus('Se alcanzó el límite de 3 intentos. Revisa el detalle del último fallo.');
-          return;
-        }
+        const targetFile =
+          activeWorkspaceFile ||
+          workspace.files.find((f) => /\.(py|ts|tsx|js|jsx)$/i.test(f.path))?.path ||
+          workspace.files[0]?.path;
+        if (!targetFile) break;
 
-        const errorLog = `${res.stdout}\n${res.stderr}`.trim().slice(0, 4000);
-        const mentionedFile =
-          activeScan.files.find((f) => errorLog.includes(f.path))?.path ??
-          activeWorkspaceFile ??
-          activeScan.files[0]?.path;
-
-        if (!mentionedFile) {
-          setAutoLoopStatus('No se identificó un archivo para corregir.');
-          return;
-        }
-
-        setAutoLoopStatus(`Intento ${attempt}/${maxAttempts}: corrigiendo ${mentionedFile} con IA...`);
-        const fileData = await readWorkspaceFileApi(cleanDir, mentionedFile);
-        const lang = inferLanguageFromPath(mentionedFile);
-        const opt = await optimizeCodeApi(
+        setAutoFixStatus(`Intento ${attempt}/3: corrigiendo ${targetFile} con IA...`);
+        const fileData = await readWorkspaceFileApi(workspace.projectDir, targetFile);
+        const fixPrompt = `Corrige el siguiente fallo detectado al ejecutar "${res.command}":\n\n${res.output.slice(0, 2500)}`;
+        const fixed = await optimizeCodeApi(
           fileData.content,
-          lang,
-          `Corrige el fallo detectado al ejecutar "${primaryCheck.command}". Mantén el código completo funcional:\n\n${errorLog}`
+          fileData.language || activeLanguage,
+          fixPrompt
         );
+        await writeWorkspaceFileApi(workspace.projectDir, targetFile, fixed.optimizedCode);
 
-        await writeWorkspaceFileApi(cleanDir, mentionedFile, opt.optimizedCode);
-        if (mentionedFile === activeWorkspaceFile) {
-          onCodeChange(opt.optimizedCode);
-          setWorkspaceDirty(false);
+        if (targetFile === activeWorkspaceFile) {
+          lastAutoOptimizedRef.current = fixed.optimizedCode;
+          onCodeChange(fixed.optimizedCode);
+          setDirty(false);
         }
+        setOptResult(fixed);
       }
+
+      const finalCheck = await runWorkspaceCheckApi(workspace.projectDir, primaryCheck.id);
+      setCheckResult(finalCheck);
+      setAutoFixStatus(
+        finalCheck.ok
+          ? 'Pruebas superadas tras las correcciones automáticas.'
+          : 'Se completaron 3 intentos. Revisa la salida de la última prueba.'
+      );
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'Error en el bucle de pruebas y corrección.');
-      setAutoLoopStatus(null);
+      setWorkspaceError(err instanceof Error ? err.message : 'Error en bucle automático.');
+      setAutoFixStatus(null);
     } finally {
       setAutoFixing(false);
     }
   };
 
   const handleBuildExe = async () => {
-    const cleanDir = (workspace?.projectDir || projectDir).trim();
-    if (!cleanDir) return;
+    if (!workspace) return;
+    if (dirty && activeWorkspaceFile) {
+      await handleSaveWorkspaceFile();
+    }
     setBuildingExe(true);
     setWorkspaceError(null);
+    setExeBuildResult(null);
     try {
-      if (workspaceDirty && activeWorkspaceFile) {
-        await writeWorkspaceFileApi(cleanDir, activeWorkspaceFile, activeCode);
-        setWorkspaceDirty(false);
-      }
-      const res = await buildWorkspaceExeApi(cleanDir);
-      setExeResult(res);
-      onActivity(res.ok ? 'Ejecutable .exe compilado correctamente.' : `Error compilando .exe (${res.exitCode}).`);
+      const res = await buildWorkspaceExeApi(workspace.projectDir);
+      setExeBuildResult(res);
+      onActivity(
+        res.ok
+          ? `Compilación .exe completada${res.exePath ? `: ${res.exePath}` : '.'}`
+          : 'Falló la compilación a .exe.'
+      );
     } catch (err) {
-      setWorkspaceError(err instanceof Error ? err.message : 'No se pudo compilar el ejecutable .exe.');
+      setWorkspaceError(err instanceof Error ? err.message : 'Error compilando .exe.');
     } finally {
       setBuildingExe(false);
     }
@@ -419,37 +467,51 @@ export function CodeStudioView({
       setOptError(null);
       setArchiveNotice(null);
       setOptimizing(true);
+      setOptProgress({
+        step: 1,
+        total: 3,
+        percent: 20,
+        label: 'Preparando código fuente',
+        detail: `Leyendo ${activeFileName || 'archivo activo'} (${activeLanguage})...`,
+      });
       try {
         const result = await optimizeCodeApi(sourceCode, activeLanguage, focus);
+        setOptProgress({
+          step: 3,
+          total: 3,
+          percent: 100,
+          label: 'Optimización lista',
+          detail: `${result.complexityBefore} → ${result.complexityAfter} · Pulsa "Aplicar" para pasarla al editor.`,
+        });
         setOptResult(result);
         lastAutoOptimizedRef.current = sourceCode;
         onActivity(`Optimización completada: ${result.complexityBefore} → ${result.complexityAfter}`);
       } catch (err) {
+        setOptProgress(null);
         setOptError(err instanceof Error ? err.message : 'No se pudo optimizar el código.');
       } finally {
         setOptimizing(false);
       }
     },
-    [activeLanguage, focus, onActivity]
+    [activeFileName, activeLanguage, focus, onActivity]
   );
 
+  // Debounced real-time optimization when toggle is enabled
   useEffect(() => {
     if (!autoOptimize || mode !== 'optimizer') return;
-    if (!activeCode.trim() || activeCode === lastAutoOptimizedRef.current) return;
+    if (!safeActiveCode.trim() || safeActiveCode === lastAutoOptimizedRef.current) return;
     const timer = window.setTimeout(() => {
-      void runOptimization(activeCode);
+      void runOptimization(safeActiveCode);
     }, 2200);
     return () => window.clearTimeout(timer);
-  }, [activeCode, autoOptimize, mode, runOptimization]);
+  }, [safeActiveCode, autoOptimize, mode, runOptimization]);
 
-  const handleApplyOptimized = async () => {
+  const handleApplyOptimized = () => {
     if (!optResult) return;
     lastAutoOptimizedRef.current = optResult.optimizedCode;
     onCodeChange(optResult.optimizedCode);
-    const cleanDir = (workspace?.projectDir || projectDir).trim();
-    if (cleanDir && activeWorkspaceFile) {
-      await writeWorkspaceFileApi(cleanDir, activeWorkspaceFile, optResult.optimizedCode);
-      setWorkspaceDirty(false);
+    if (workspace && activeWorkspaceFile) {
+      setDirty(true);
     }
     onActivity('Código optimizado aplicado al editor activo.');
   };
@@ -478,38 +540,6 @@ export function CodeStudioView({
     }
   };
 
-  const appendStructureEntry = (asFileInFolder: boolean) => {
-    const folder = builderFolder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    const item = builderItem.trim().replace(/\\/g, '/').replace(/^\/+/, '');
-    const entry = asFileInFolder
-      ? folder && item
-        ? `${folder}/${item}`
-        : item || (folder ? `${folder}/.gitkeep` : '')
-      : folder
-        ? `${folder}/.gitkeep`
-        : '';
-
-    if (!entry) return;
-    setFolderStructure((prev) => {
-      const lines = prev
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (!lines.includes(entry)) {
-        lines.push(entry);
-      }
-      return lines.join('\n');
-    });
-    if (asFileInFolder) setBuilderItem('');
-  };
-
-  const clearGenTimer = () => {
-    if (genTimerRef.current !== null) {
-      window.clearInterval(genTimerRef.current);
-      genTimerRef.current = null;
-    }
-  };
-
   const handleGenerateApp = async () => {
     if (!appPrompt.trim()) {
       setGenError('Describe qué aplicación quieres construir.');
@@ -519,119 +549,111 @@ export function CodeStudioView({
     setArchiveNotice(null);
     setGenerating(true);
 
-    const startedAt = Date.now();
-    const cleanDir = projectDir.trim();
+    const parsedStructure = folderStructureText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    const hasTargetDir = Boolean(targetGenDir.trim());
+    const totalSteps = hasTargetDir ? 4 : 3;
 
     setGenProgress({
-      percent: 10,
-      stage: 'Paso 1/4 · Preparando arquitectura',
-      detail: 'Analizando objetivo, stack tecnológico y estructura de carpetas...',
-      elapsedSec: 0,
+      step: 1,
+      total: totalSteps,
+      percent: 18,
+      label: 'Preparando arquitectura',
+      detail:
+        parsedStructure.length > 0
+          ? `Organizando estructura solicitada (${parsedStructure.length} rutas)...`
+          : 'Analizando requisitos y dependencias del stack...',
     });
 
-    clearGenTimer();
-    genTimerRef.current = window.setInterval(() => {
-      const elapsedMs = Date.now() - startedAt;
-      const elapsedSec = Math.floor(elapsedMs / 1000);
-      const percent = Math.min(82, 16 + Math.round(66 * (1 - Math.exp(-elapsedMs / 15000))));
+    const timerStep2 = window.setTimeout(() => {
+      setGenProgress((prev) =>
+        prev && prev.step < 2
+          ? {
+              step: 2,
+              total: totalSteps,
+              percent: 48,
+              label: 'Generando código con Gemini',
+              detail: 'Escribiendo módulos, pruebas unitarias y configuración...',
+            }
+          : prev
+      );
+    }, 1400);
 
-      let detail = 'Analizando requerimientos y diseño del proyecto...';
-      if (elapsedMs >= 4000 && elapsedMs < 13000) {
-        detail = 'Diseñando módulos, dependencias y estructura de carpetas...';
-      } else if (elapsedMs >= 13000 && elapsedMs < 26000) {
-        detail = 'Escribiendo código fuente completo y pruebas automáticas...';
-      } else if (elapsedMs >= 26000) {
-        detail = 'Validando archivos finales con IA (o cambiando a modelo de respaldo si hay saturación)...';
-      }
-
-      setGenProgress({
-        percent,
-        stage: 'Paso 2/4 · Generando aplicación con IA',
-        detail,
-        elapsedSec,
-      });
-    }, 350);
+    const timerStep3 = window.setTimeout(() => {
+      setGenProgress((prev) =>
+        prev && prev.percent < 76
+          ? {
+              step: 2,
+              total: totalSteps,
+              percent: 72,
+              label: 'Validando archivos generados',
+              detail: 'Revisando imports, punto de entrada y estructura final...',
+            }
+          : prev
+      );
+    }, 6500);
 
     try {
-      const result = await generateAppApi(appPrompt.trim(), stack, folderStructure.trim() || undefined);
-      clearGenTimer();
+      const result = await generateAppApi(
+        appPrompt.trim(),
+        stack,
+        parsedStructure.length > 0 ? parsedStructure : undefined
+      );
+      window.clearTimeout(timerStep2);
+      window.clearTimeout(timerStep3);
+
       setGeneratedApp(result);
       setSelectedFileIdx(0);
 
-      if (cleanDir) {
+      if (hasTargetDir) {
         setGenProgress({
+          step: 3,
+          total: totalSteps,
           percent: 88,
-          stage: 'Paso 3/4 · Escribiendo proyecto en disco',
-          detail: `Creando ${result.files.length} archivos en ${cleanDir}...`,
-          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
+          label: 'Guardando archivos en disco',
+          detail: `Creando ${result.files.length} archivos en ${targetGenDir.trim()}...`,
         });
 
-        const materialized = await materializeProjectApi(cleanDir, result.files);
-        setWorkspace(materialized.scan);
-        setProjectDir(materialized.projectDir);
-        persistDir(materialized.projectDir);
-        if (materialized.scan.files.length > 0) {
-          const first =
-            materialized.scan.files.find((f) => !f.path.endsWith('.gitkeep')) ??
-            materialized.scan.files[0];
-          await openFileFromWorkspace(materialized.projectDir, first.path);
-        }
-
-        setGenProgress({
-          percent: 100,
-          stage: 'Paso 4/4 · Completado',
-          detail: `${materialized.count} archivos listos en disco.`,
-          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
-        });
-
-        setArchiveNotice(
-          `Proyecto "${result.appName}" generado y guardado (${materialized.count} archivos) en ${materialized.projectDir}.`
+        const scan = await materializeProjectApi(
+          targetGenDir.trim(),
+          result.files.map((f) => ({ path: f.path, content: f.content }))
         );
-        onActivity(`Proyecto "${result.appName}" creado en disco (${materialized.count} archivos).`);
+        const resolvedDir = scan.projectDir || scan.rootDir || targetGenDir.trim();
+        setWorkspace({ ...scan, projectDir: resolvedDir });
+        setWorkspaceDirInput(resolvedDir);
+        if (scan.files.length > 0) {
+          const first = scan.files[0];
+          await loadFileFromWorkspace(resolvedDir, first.path, first.language);
+        }
+        setGenProgress({
+          step: 4,
+          total: totalSteps,
+          percent: 100,
+          label: 'Proyecto creado y listo',
+          detail: `${result.files.length} archivos guardados en ${resolvedDir}.`,
+        });
+        setArchiveNotice(`Proyecto "${result.appName}" creado en disco (${resolvedDir}).`);
+        onActivity(`Proyecto "${result.appName}" generado y guardado en ${resolvedDir}.`);
       } else {
         setGenProgress({
+          step: 3,
+          total: totalSteps,
           percent: 100,
-          stage: 'Completado',
-          detail: `${result.files.length} archivos generados correctamente.`,
-          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
+          label: 'Generación completada',
+          detail: `${result.files.length} archivos generados listos para revisar o descargar.`,
         });
         onActivity(`Aplicación "${result.appName}" generada (${result.files.length} archivos).`);
       }
-
-      window.setTimeout(() => {
-        setGenProgress(null);
-      }, 900);
     } catch (err) {
-      clearGenTimer();
+      window.clearTimeout(timerStep2);
+      window.clearTimeout(timerStep3);
       setGenProgress(null);
       setGenError(err instanceof Error ? err.message : 'No se pudo generar la aplicación.');
     } finally {
       setGenerating(false);
-    }
-  };
-
-  const handleMaterializeExisting = async () => {
-    if (!generatedApp) return;
-    let cleanDir = projectDir.trim();
-    if (!cleanDir) {
-      const picked = await pickWorkspaceFolderApi();
-      if (picked.canceled || !picked.projectDir.trim()) return;
-      cleanDir = picked.projectDir.trim();
-      setProjectDir(cleanDir);
-      persistDir(cleanDir);
-    }
-
-    setGenError(null);
-    try {
-      const materialized = await materializeProjectApi(cleanDir, generatedApp.files);
-      setWorkspace(materialized.scan);
-      if (materialized.scan.files.length > 0) {
-        await openFileFromWorkspace(materialized.projectDir, materialized.scan.files[0].path);
-      }
-      setArchiveNotice(`${materialized.count} archivos creados en disco en ${materialized.projectDir}.`);
-      setMode('optimizer');
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : 'No se pudieron crear los archivos en disco.');
     }
   };
 
@@ -650,6 +672,20 @@ export function CodeStudioView({
         for (const file of generatedApp.files) {
           root.file(file.path.replace(/^\/+/, ''), file.content);
         }
+        root.file(
+          'ARQUITECTURA.md',
+          [
+            `# ${generatedApp.appName}`,
+            '',
+            generatedApp.summary,
+            '',
+            `## Stack`,
+            ...generatedApp.stack.map((s) => `- ${s}`),
+            '',
+            `## Notas de arquitectura`,
+            ...generatedApp.architectureNotes.map((n) => `- ${n}`),
+          ].join('\n')
+        );
       }
       const blob = await zip.generateAsync({ type: 'blob' });
       const url = URL.createObjectURL(blob);
@@ -660,6 +696,7 @@ export function CodeStudioView({
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
+      onActivity(`Proyecto "${generatedApp.appName}" exportado en ${folderName}.zip.`);
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'Error generando el archivo ZIP.');
     } finally {
@@ -680,9 +717,13 @@ export function CodeStudioView({
         '',
         'Archivos generados:',
         ...generatedApp.files.map((f) => `- ${f.path}: ${f.description}`),
+        '',
+        'Notas de arquitectura:',
+        ...generatedApp.architectureNotes.map((n) => `- ${n}`),
       ].join('\n');
       await postVaultMessageApi(`Blueprint: ${generatedApp.appName}`, body);
       setArchiveNotice('Blueprint archivado y cifrado en .panal/mensajes.dat.');
+      onActivity(`Blueprint "${generatedApp.appName}" archivado en Panalcore.`);
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'No se pudo archivar el blueprint.');
     } finally {
@@ -691,8 +732,9 @@ export function CodeStudioView({
   };
 
   const loadGeneratedIntoEditor = (file: GeneratedFile) => {
-    onFileNameChange(file.path.split('/').pop() || file.path);
+    onFileNameChange(file.path);
     onLanguageChange(file.language.toLowerCase());
+    lastAutoOptimizedRef.current = file.content;
     onCodeChange(file.content);
     setMode('optimizer');
   };
@@ -719,13 +761,6 @@ export function CodeStudioView({
     }
   };
 
-  const filteredWorkspaceFiles = useMemo(() => {
-    if (!workspace) return [];
-    const q = fileFilter.trim().toLowerCase();
-    if (!q) return workspace.files;
-    return workspace.files.filter((f) => f.path.toLowerCase().includes(q));
-  }, [fileFilter, workspace]);
-
   const selectedGenFile = generatedApp?.files[selectedFileIdx] ?? null;
   const scoreColor =
     metrics.score >= 85
@@ -736,13 +771,15 @@ export function CodeStudioView({
 
   return (
     <div className="p-6 lg:p-8 space-y-6 max-w-[1460px]">
+      {/* Mode Switch Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-white/8">
         <div>
           <h1 className="font-display text-2xl font-semibold text-[#F8FAFC] text-balance">
             Estudio de código
           </h1>
           <p className="text-sm text-[#94A3B8] mt-1">
-            Edición local en disco, pruebas automáticas con bucle de corrección y compilación directa a <code className="font-mono text-[#FDE68A]">.exe</code>.
+            Edición local en disco, pruebas automáticas con bucle de corrección y compilación directa a{' '}
+            <code className="font-mono text-[#FDE68A]">.exe</code>.
           </p>
         </div>
         <div className="inline-flex items-center p-1 rounded-lg bg-[#11161D] border border-white/8 shrink-0">
@@ -786,83 +823,86 @@ export function CodeStudioView({
 
       {mode === 'optimizer' ? (
         <div className="space-y-4">
+          {/* Local Disk Workspace Bar */}
           <div className="rounded-xl bg-[#11161D] border border-white/10 p-4 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => void handlePickFolder(true)}
-                disabled={workspaceLoading}
-                className="h-9 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/35 text-xs font-semibold text-[#BAE6FD] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                disabled={loadingWorkspace}
+                className="h-9 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/35 text-xs font-semibold text-[#7DD3FC] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 <span>Abrir carpeta</span>
               </button>
               <input
                 type="text"
-                value={projectDir}
-                onChange={(e) => setProjectDir(e.target.value)}
+                value={workspaceDirInput}
+                onChange={(e) => setWorkspaceDirInput(e.target.value)}
                 placeholder="Pega la ruta de tu proyecto en Windows (ej. C:\Proyectos\MiApp)"
                 className="flex-1 min-w-[240px] h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/10 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
               />
               <button
                 type="button"
-                onClick={() => void loadWorkspace(projectDir)}
-                disabled={workspaceLoading || !projectDir.trim()}
-                className="h-9 px-3.5 rounded-lg border border-white/12 hover:bg-white/[0.06] disabled:opacity-50 text-xs font-medium text-[#E6EDF3] whitespace-nowrap cursor-pointer"
+                onClick={() => void handleLoadWorkspace(workspaceDirInput)}
+                disabled={loadingWorkspace || !(workspaceDirInput || '').trim()}
+                className="h-9 px-3.5 rounded-lg border border-white/12 hover:bg-white/[0.06] disabled:opacity-50 text-xs font-medium text-[#E6EDF3] cursor-pointer whitespace-nowrap"
               >
-                {workspaceLoading ? 'Cargando...' : 'Cargar ruta'}
+                {loadingWorkspace ? 'Cargando...' : 'Cargar ruta'}
               </button>
               {activeWorkspaceFile && (
                 <button
                   type="button"
                   onClick={() => void handleSaveWorkspaceFile()}
-                  disabled={savingFile || !workspaceDirty}
+                  disabled={savingFile || !dirty}
                   className={`h-9 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                    workspaceDirty
-                      ? 'bg-[#3FB950] hover:bg-[#56D364] text-[#0A0E14]'
-                      : 'bg-[#3FB950]/15 border border-[#3FB950]/35 text-[#7EE787]'
+                    dirty
+                      ? 'bg-[#3FB950] hover:bg-[#46C958] text-[#0A0E14]'
+                      : 'bg-[#3FB950]/15 border border-[#3FB950]/30 text-[#7EE787]'
                   }`}
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>{savingFile ? 'Guardando...' : workspaceDirty ? 'Guardar' : 'Guardado'}</span>
+                  <span>{savingFile ? 'Guardando...' : dirty ? 'Guardar' : 'Guardado'}</span>
                 </button>
               )}
             </div>
 
-            {workspaceError && (
-              <p className="text-xs text-[#FFA198]">{workspaceError}</p>
-            )}
+            {workspaceError && <p className="text-xs text-[#FFA198]">{workspaceError}</p>}
 
             {workspace && (
               <div className="space-y-3 pt-2 border-t border-white/8">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs text-[#CBD5E1]">
-                    Proyecto: <strong className="text-[#F8FAFC]">{workspace.projectName}</strong> ({workspace.files.length} archivos)
+                    Proyecto: <strong className="text-[#F8FAFC]">{workspace.projectName || workspace.name}</strong> (
+                    {workspace.files.length} archivos)
                   </span>
                   <input
                     type="text"
                     value={fileFilter}
                     onChange={(e) => setFileFilter(e.target.value)}
                     placeholder="Filtrar archivo..."
-                    className="h-7 px-2.5 rounded-md bg-[#0B0F14] border border-white/10 text-xs text-[#E6EDF3] placeholder:text-[#64748B] w-44 focus:outline-none focus:border-[#38BDF8]"
+                    className="h-8 w-52 px-2.5 rounded-md bg-[#0B0F14] border border-white/10 text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                   />
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                  {filteredWorkspaceFiles.slice(0, 60).map((file) => (
-                    <button
-                      key={file.path}
-                      type="button"
-                      onClick={() => void openFileFromWorkspace(workspace.projectDir, file.path)}
-                      className={`px-2.5 py-1 rounded-md font-mono text-[11px] whitespace-nowrap border cursor-pointer transition-colors ${
-                        activeWorkspaceFile === file.path
-                          ? 'bg-[#38BDF8]/18 border-[#38BDF8]/50 text-[#F8FAFC]'
-                          : 'bg-[#0B0F14] border-white/8 text-[#94A3B8] hover:text-[#E6EDF3]'
-                      }`}
-                    >
-                      {file.path}
-                    </button>
-                  ))}
+                  {filteredWorkspaceFiles.map((file) => {
+                    const selected = file.path === activeWorkspaceFile;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        onClick={() => void loadFileFromWorkspace(workspace.projectDir, file.path, file.language)}
+                        className={`px-2.5 py-1.5 rounded-md font-mono text-[11.5px] whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-[#38BDF8]/18 border-[#38BDF8]/50 text-[#F8FAFC]'
+                            : 'bg-[#0B0F14] border-white/8 text-[#94A3B8] hover:text-[#E6EDF3]'
+                        }`}
+                      >
+                        {file.path}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -872,30 +912,22 @@ export function CodeStudioView({
                       key={chk.id}
                       type="button"
                       onClick={() => void handleRunCheck(chk.id)}
-                      disabled={Boolean(runningCheckId) || autoFixing || buildingExe}
-                      className="h-8 px-3 rounded-lg bg-[#0B0F14] hover:bg-white/[0.06] border border-white/12 text-xs font-mono text-[#7EE787] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      disabled={Boolean(runningCheckId) || autoFixing}
+                      className="h-8 px-3 rounded-lg bg-[#0B0F14] hover:bg-white/[0.06] border border-white/12 text-xs font-mono text-[#E6EDF3] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
-                      {runningCheckId === chk.id ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Play className="w-3 h-3" />
-                      )}
-                      <span>{chk.label}</span>
+                      <Play className="w-3 h-3 text-[#3FB950]" />
+                      <span>{runningCheckId === chk.id ? 'Ejecutando...' : chk.label}</span>
                     </button>
                   ))}
 
                   {workspace.checks.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => void handleAutoTestAndFixLoop()}
-                      disabled={autoFixing || Boolean(runningCheckId) || buildingExe}
-                      className="h-8 px-3.5 rounded-lg bg-[#D97706] hover:bg-[#E5A00D] disabled:opacity-55 text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => void handleAutoFixLoop()}
+                      disabled={autoFixing || Boolean(runningCheckId)}
+                      className="h-8 px-3.5 rounded-lg bg-[#F59E0B] hover:bg-[#FBBF24] disabled:opacity-55 text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      {autoFixing ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Zap className="w-3.5 h-3.5" />
-                      )}
+                      <Zap className="w-3.5 h-3.5" />
                       <span>{autoFixing ? 'Probando y corrigiendo...' : 'Bucle automático (test + fix)'}</span>
                     </button>
                   )}
@@ -903,19 +935,16 @@ export function CodeStudioView({
                   <button
                     type="button"
                     onClick={() => void handleBuildExe()}
-                    disabled={buildingExe || autoFixing}
-                    className="h-8 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/40 disabled:opacity-55 text-[#BAE6FD] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    disabled={!workspace.canBuildExe || buildingExe}
+                    title={workspace.exeHint}
+                    className="h-8 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 disabled:opacity-45 border border-[#38BDF8]/35 text-xs font-semibold text-[#7DD3FC] inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    {buildingExe ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Package className="w-3.5 h-3.5" />
-                    )}
+                    <Package className="w-3.5 h-3.5" />
                     <span>{buildingExe ? 'Compilando .exe...' : 'Compilar .exe'}</span>
                   </button>
 
-                  {autoLoopStatus && (
-                    <span className="text-xs text-[#FDE68A]">{autoLoopStatus}</span>
+                  {autoFixStatus && (
+                    <span className="text-xs text-[#FDE68A] ml-1">{autoFixStatus}</span>
                   )}
                 </div>
 
@@ -923,7 +952,7 @@ export function CodeStudioView({
                   <div
                     className={`rounded-lg border p-3 text-xs font-mono space-y-2 ${
                       checkResult.ok
-                        ? 'border-[#3FB950]/40 bg-[#3FB950]/10 text-[#7EE787]'
+                        ? 'border-[#3FB950]/35 bg-[#3FB950]/8 text-[#7EE787]'
                         : 'border-[#F85149]/40 bg-[#F85149]/10 text-[#FFA198]'
                     }`}
                   >
@@ -931,69 +960,64 @@ export function CodeStudioView({
                       <span>
                         {checkResult.ok ? '✓' : '✕'} {checkResult.command} · {checkResult.durationMs}ms
                       </span>
-                      {!checkResult.ok && activeWorkspaceFile && (
+                      {!checkResult.ok && !autoFixing && (
                         <button
                           type="button"
-                          onClick={() => void runOptimization(activeCode)}
-                          className="px-2.5 py-1 rounded bg-[#D97706] text-[#0A0E14] font-sans font-semibold cursor-pointer"
+                          onClick={() => {
+                            setFocus(
+                              `Corrige este fallo detectado por ${checkResult.command}:\n${checkResult.output.slice(0, 1200)}`
+                            );
+                            void runOptimization(safeActiveCode);
+                          }}
+                          className="px-2.5 py-1 rounded bg-[#F59E0B] text-[#0A0E14] font-sans font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer"
                         >
-                          Corregir fallo en archivo activo
+                          <Wrench className="w-3 h-3" />
+                          <span>Corregir fallo en archivo activo</span>
                         </button>
                       )}
                     </div>
-                    {(checkResult.stdout || checkResult.stderr) && (
-                      <pre className="whitespace-pre-wrap text-[11px] text-[#E6EDF3] max-h-44 overflow-auto">
-                        {[checkResult.stdout, checkResult.stderr].filter(Boolean).join('\n')}
-                      </pre>
-                    )}
+                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[11.5px] text-[#E6EDF3]">
+                      {checkResult.output}
+                    </pre>
                   </div>
                 )}
 
-                {exeResult && (
+                {exeBuildResult && (
                   <div
-                    className={`rounded-lg border p-3 text-xs font-mono space-y-2 ${
-                      exeResult.ok
-                        ? 'border-[#3FB950]/40 bg-[#3FB950]/10 text-[#7EE787]'
+                    className={`rounded-lg border p-3 text-xs font-mono space-y-1.5 ${
+                      exeBuildResult.ok
+                        ? 'border-[#38BDF8]/40 bg-[#38BDF8]/10 text-[#7DD3FC]'
                         : 'border-[#F85149]/40 bg-[#F85149]/10 text-[#FFA198]'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        {exeResult.ok ? '✓ Ejecutable .exe listo' : `✕ Error compilando .exe (código ${exeResult.exitCode})`} · {exeResult.durationMs}ms
-                      </span>
-                      {exeResult.outputDir && (
-                        <span className="text-[#E6EDF3]">{exeResult.outputDir}</span>
-                      )}
+                    <div className="font-semibold">
+                      {exeBuildResult.ok
+                        ? `✓ Ejecutable generado (${exeBuildResult.durationMs}ms)${exeBuildResult.exePath ? `: ${exeBuildResult.exePath}` : ''}`
+                        : `✕ Error compilando .exe (${exeBuildResult.command})`}
                     </div>
-                    {exeResult.artifacts && exeResult.artifacts.length > 0 && (
-                      <div className="text-[#BAE6FD]">
-                        Archivos generados: {exeResult.artifacts.join(' · ')}
-                      </div>
-                    )}
-                    {(exeResult.stdout || exeResult.stderr) && (
-                      <pre className="whitespace-pre-wrap text-[11px] text-[#E6EDF3] max-h-44 overflow-auto">
-                        {[exeResult.stdout, exeResult.stderr].filter(Boolean).join('\n')}
-                      </pre>
-                    )}
+                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[11.5px] text-[#E6EDF3]">
+                      {exeBuildResult.output}
+                    </pre>
                   </div>
                 )}
               </div>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          {/* Optimizer Controls */}
+          <div className="flex flex-wrap items-center gap-2.5 p-3 rounded-xl bg-[#11161D] border border-white/8">
             <input
               type="text"
               value={activeFileName}
               onChange={(e) => onFileNameChange(e.target.value)}
-              aria-label="Nombre de archivo"
-              className="h-9 px-3 rounded-lg bg-[#11161D] border border-white/10 font-mono text-xs text-[#F8FAFC] w-52 focus:outline-none focus:border-[#38BDF8]"
+              aria-label="Nombre del archivo"
+              className="w-48 h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/10 font-mono text-xs text-[#F8FAFC] focus:outline-none focus:border-[#38BDF8]"
             />
             <select
               value={activeLanguage}
               onChange={(e) => onLanguageChange(e.target.value)}
-              aria-label="Lenguaje de programación"
-              className="h-9 px-3 rounded-lg bg-[#11161D] border border-white/10 text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
+              aria-label="Lenguaje"
+              className="h-9 px-2.5 rounded-lg bg-[#0B0F14] border border-white/10 text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
             >
               {LANGUAGES.map((lang) => (
                 <option key={lang} value={lang}>
@@ -1005,41 +1029,72 @@ export function CodeStudioView({
               type="text"
               value={focus}
               onChange={(e) => setFocus(e.target.value)}
-              placeholder="Prioridad de optimización..."
-              className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#11161D] border border-white/10 text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
+              placeholder="Instrucción u objetivo de optimización o mejora..."
+              className="flex-1 min-w-[220px] h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/10 text-xs text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
             />
-            <label className="h-9 px-3 rounded-lg border border-white/10 bg-[#11161D] inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer whitespace-nowrap select-none">
+            <label className="inline-flex items-center gap-2 px-3 h-9 rounded-lg border border-white/10 bg-[#0B0F14] text-xs text-[#CBD5E1] cursor-pointer select-none whitespace-nowrap">
               <input
                 type="checkbox"
                 checked={autoOptimize}
                 onChange={(e) => setAutoOptimize(e.target.checked)}
                 className="accent-[#38BDF8]"
               />
-              <Zap className={`w-3.5 h-3.5 ${autoOptimize ? 'text-[#38BDF8]' : 'text-[#6E7681]'}`} />
+              <Zap className="w-3.5 h-3.5 text-[#E5A00D]" />
               <span>En vivo</span>
             </label>
             <button
               type="button"
               onClick={onSendToDocs}
-              className="h-9 px-3 rounded-lg border border-white/12 text-xs font-medium text-[#CBD5E1] hover:bg-white/[0.05] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="h-9 px-3.5 rounded-lg border border-white/10 text-xs font-medium text-[#CBD5E1] hover:text-[#F8FAFC] hover:bg-white/[0.05] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <FileText className="w-3.5 h-3.5" />
               <span>Documentar</span>
             </button>
             <button
               type="button"
-              onClick={() => void runOptimization(activeCode)}
-              disabled={optimizing}
-              className="h-9 px-4 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-55 text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              onClick={() => void runOptimization(safeActiveCode)}
+              disabled={optimizing || !safeActiveCode.trim()}
+              className="h-9 px-4 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-55 text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
-              <Wand2 className="w-3.5 h-3.5" />
+              {optimizing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
               <span>{optimizing ? 'Optimizando...' : 'Optimizar ahora'}</span>
             </button>
           </div>
 
-          <div className="rounded-lg border border-white/8 bg-[#0F151D] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-5 tabular-nums">
-              <span>
+          {/* Live Progress Bar for Optimizer */}
+          {optProgress && (optimizing || optProgress.percent === 100) && (
+            <div className="rounded-xl bg-[#0D1117] border border-[#38BDF8]/30 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[#E6EDF3] font-medium">
+                  {optimizing ? (
+                    <Loader2 className="w-3.5 h-3.5 text-[#38BDF8] animate-spin shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#3FB950] shrink-0" />
+                  )}
+                  <span>
+                    Paso {optProgress.step}/{optProgress.total}: {optProgress.label}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-[#7DD3FC] tabular-nums">
+                  {optProgress.percent}%{optimizing ? ` · ${optElapsedSec}s` : ''}
+                </span>
+              </div>
+              <div className="h-2 w-full rounded-full bg-white/8 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-500 ${
+                    optProgress.percent === 100 ? 'bg-[#3FB950]' : 'bg-[#38BDF8]'
+                  }`}
+                  style={{ width: `${optProgress.percent}%` }}
+                />
+              </div>
+              <p className="text-[11.5px] text-[#94A3B8]">{optProgress.detail}</p>
+            </div>
+          )}
+
+          {/* Live Static Metrics Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0F141B] border border-white/8 text-xs">
+            <div className="flex flex-wrap items-center gap-5">
+              <span className="text-[#94A3B8]">
                 Salud estática:{' '}
                 <strong className={`font-mono ${scoreColor}`}>{metrics.score}/100</strong>
               </span>
@@ -1053,21 +1108,30 @@ export function CodeStudioView({
                 Líneas: <strong className="font-mono text-[#E6EDF3]">{metrics.lines}</strong>
               </span>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowDiagnostics((v) => !v)}
-              className="text-xs text-[#94A3B8] hover:text-[#F8FAFC] cursor-pointer whitespace-nowrap"
-            >
-              {metrics.diagnostics.length === 0
-                ? 'Sin alertas locales'
-                : `${metrics.diagnostics.length} alerta(s) · ${showDiagnostics ? 'Ocultar' : 'Ver'}`}
-            </button>
+
+            {metrics.diagnostics.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[#FDE68A] hover:underline cursor-pointer"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>
+                  {metrics.diagnostics.length} hallazgo(s) en vivo ({showDiagnostics ? 'ocultar' : 'ver'})
+                </span>
+              </button>
+            ) : (
+              <span className="text-[#3FB950]">Sin alertas locales</span>
+            )}
           </div>
 
           {showDiagnostics && metrics.diagnostics.length > 0 && (
-            <div className="rounded-lg border border-white/8 bg-[#0D1117] divide-y divide-white/6">
+            <div className="rounded-xl bg-[#11161D] border border-white/8 p-3 grid grid-cols-1 md:grid-cols-2 gap-2">
               {metrics.diagnostics.map((d) => (
-                <div key={d.id} className="px-4 py-2 flex items-start gap-2.5 text-xs">
+                <div
+                  key={d.id}
+                  className="flex items-start gap-2.5 px-3 py-2 rounded-lg bg-[#0B0F14] border border-white/6 text-xs"
+                >
                   {d.severity === 'error' ? (
                     <AlertTriangle className="w-3.5 h-3.5 text-[#F85149] shrink-0 mt-0.5" />
                   ) : d.severity === 'warn' ? (
@@ -1075,11 +1139,13 @@ export function CodeStudioView({
                   ) : (
                     <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0 mt-0.5" />
                   )}
-                  <span className="font-mono text-[#8B949E] shrink-0 w-16">
-                    {d.line ? `L${d.line}` : 'Global'}
-                  </span>
-                  <span className="text-[#CBD5E1] font-medium shrink-0 w-24">{d.category}</span>
-                  <span className="text-[#94A3B8]">{d.message}</span>
+                  <div className="min-w-0">
+                    <span className="font-mono text-[#94A3B8] mr-1.5">
+                      [{d.category}
+                      {d.line ? `:L${d.line}` : ''}]
+                    </span>
+                    <span className="text-[#CBD5E1]">{d.message}</span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -1091,31 +1157,32 @@ export function CodeStudioView({
             </div>
           )}
 
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-            <div className="rounded-xl bg-[#0D1117] border border-white/10 flex flex-col min-h-[430px]">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/8 bg-[#11161D] rounded-t-xl">
-                <span className="font-mono text-xs text-[#CBD5E1]">{activeFileName}</span>
-                <span className="text-xs text-[#8B949E] tabular-nums">
+          {/* Dual Pane Editor + Result/Diff */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="rounded-xl bg-[#0D1117] border border-white/10 overflow-hidden flex flex-col">
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/8 bg-[#11161D]">
+                <span className="font-mono text-xs text-[#94A3B8]">{activeFileName}</span>
+                <span className="text-xs text-[#6E7681]">
                   {metrics.lines} líneas · {metrics.characters} caracteres
                 </span>
               </div>
               <textarea
-                value={activeCode}
+                value={safeActiveCode}
                 onChange={(e) => {
                   onCodeChange(e.target.value);
-                  if (activeWorkspaceFile) setWorkspaceDirty(true);
+                  if (workspace && activeWorkspaceFile) setDirty(true);
                 }}
                 spellCheck={false}
-                className="flex-1 w-full p-4 bg-transparent font-mono text-[13px] leading-relaxed text-[#E6EDF3] resize-none focus:outline-none min-h-[380px]"
+                className="w-full h-[400px] p-4 bg-transparent font-mono text-[13px] leading-relaxed text-[#E6EDF3] resize-none focus:outline-none"
               />
             </div>
 
-            <div className="rounded-xl bg-[#0D1117] border border-white/10 flex flex-col min-h-[430px]">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-white/8 bg-[#11161D] rounded-t-xl">
+            <div className="rounded-xl bg-[#0D1117] border border-white/10 overflow-hidden flex flex-col">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-white/8 bg-[#11161D]">
                 <div className="flex items-center gap-3">
                   <span className="text-xs font-medium text-[#CBD5E1]">Resultado optimizado</span>
                   {optResult && (
-                    <div className="inline-flex rounded bg-[#0A0E14] p-0.5 border border-white/8">
+                    <div className="inline-flex rounded-md bg-[#0B0F14] p-0.5 border border-white/10">
                       <button
                         type="button"
                         onClick={() => setOutputView('code')}
@@ -1163,7 +1230,7 @@ export function CodeStudioView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleApplyOptimized()}
+                      onClick={handleApplyOptimized}
                       className="text-xs font-semibold text-[#38BDF8] hover:text-[#7DD3FC] cursor-pointer"
                     >
                       Aplicar
@@ -1212,7 +1279,8 @@ export function CodeStudioView({
                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
                   <Wand2 className="w-8 h-8 text-[#475569] mb-3" />
                   <p className="text-sm text-[#94A3B8] max-w-xs">
-                    Pulsa <strong className="text-[#E6EDF3]">Optimizar ahora</strong> o abre una carpeta para editar, probar y compilar en <strong className="text-[#E6EDF3]">.exe</strong>.
+                    Pulsa <strong className="text-[#E6EDF3]">Optimizar ahora</strong> o activa{' '}
+                    <strong className="text-[#E6EDF3]">En vivo</strong> para recibir refactorización, diff línea por línea y mejoras.
                   </p>
                 </div>
               )}
@@ -1256,26 +1324,22 @@ export function CodeStudioView({
       ) : (
         <div className="space-y-6">
           <div className="rounded-xl bg-[#11161D] border border-white/10 p-5 space-y-4">
+            {/* Destination Folder Row */}
             <div className="flex flex-wrap items-center gap-2.5 pb-3 border-b border-white/8">
               <button
                 type="button"
                 onClick={() => void handlePickFolder(false)}
-                disabled={generating}
-                className="h-9 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/35 disabled:opacity-50 text-xs font-semibold text-[#BAE6FD] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="h-9 px-3.5 rounded-lg bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 border border-[#38BDF8]/35 text-xs font-semibold text-[#7DD3FC] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
-                <FolderOpen className="w-3.5 h-3.5" />
+                <FolderPlus className="w-3.5 h-3.5" />
                 <span>Elegir carpeta</span>
               </button>
               <input
                 type="text"
-                value={projectDir}
-                onChange={(e) => {
-                  setProjectDir(e.target.value);
-                  persistDir(e.target.value);
-                }}
-                disabled={generating}
-                placeholder="Carpeta de destino donde se crearán los archivos automáticamente (ej. C:\Proyectos\MiGuardian)"
-                className="flex-1 min-w-[240px] h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/12 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
+                value={targetGenDir}
+                onChange={(e) => setTargetGenDir(e.target.value)}
+                placeholder="Carpeta destino en disco (opcional, ej. C:\Proyectos\MiGuardian)"
+                className="flex-1 min-w-[240px] h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/10 font-mono text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
               />
             </div>
 
@@ -1285,13 +1349,12 @@ export function CodeStudioView({
                 <button
                   key={p.label}
                   type="button"
-                  disabled={generating}
                   onClick={() => {
                     setAppPrompt(p.prompt);
                     setStack(p.stack);
-                    if (p.structure) setFolderStructure(p.structure);
+                    setFolderStructureText(p.structure.join('\n'));
                   }}
-                  className="px-3 py-1 rounded-md border border-white/10 text-xs text-[#CBD5E1] hover:bg-white/[0.06] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  className="px-3 py-1 rounded-md border border-white/10 text-xs text-[#CBD5E1] hover:bg-white/[0.06] cursor-pointer whitespace-nowrap"
                 >
                   {p.label}
                 </button>
@@ -1299,7 +1362,7 @@ export function CodeStudioView({
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-7 flex flex-col justify-between gap-3">
+              <div className="lg:col-span-6 space-y-3">
                 <div>
                   <label className="block text-xs font-medium text-[#CBD5E1] mb-1.5">
                     Describe la aplicación o módulo que deseas construir
@@ -1308,14 +1371,12 @@ export function CodeStudioView({
                     rows={5}
                     value={appPrompt}
                     onChange={(e) => setAppPrompt(e.target.value)}
-                    disabled={generating}
-                    placeholder="Ej: Crea una aplicación guardián con el objetivo de vigilar, diagnosticar y proteger..."
-                    className="w-full p-3 rounded-lg bg-[#0B0F14] border border-white/12 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
+                    placeholder="Ej: Guardián para Panalcore en segundo plano con icono junto al reloj, lectura de .panal y pruebas unitarias."
+                    className="w-full p-3 rounded-lg bg-[#0B0F14] border border-white/12 text-sm text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                   />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                  <div className="sm:col-span-8">
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="flex-1">
                     <label className="block text-xs font-medium text-[#CBD5E1] mb-1.5">
                       Stack tecnológico
                     </label>
@@ -1323,26 +1384,21 @@ export function CodeStudioView({
                       type="text"
                       value={stack}
                       onChange={(e) => setStack(e.target.value)}
-                      disabled={generating}
-                      className="w-full h-10 px-3 rounded-lg bg-[#0B0F14] border border-white/12 text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
+                      className="w-full h-10 px-3 rounded-lg bg-[#0B0F14] border border-white/12 text-xs text-[#E6EDF3] focus:outline-none focus:border-[#38BDF8]"
                     />
                   </div>
-                  <div className="sm:col-span-4">
+                  <div className="sm:self-end">
                     <button
                       type="button"
                       onClick={() => void handleGenerateApp()}
                       disabled={generating}
-                      className="w-full h-10 px-3 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-65 text-[#0A0E14] text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                      className="w-full sm:w-auto h-10 px-4 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] disabled:opacity-55 text-[#0A0E14] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                     >
-                      {generating ? (
-                        <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
-                      ) : (
-                        <Sparkles className="w-4 h-4 shrink-0" />
-                      )}
+                      {generating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
                       <span>
                         {generating
                           ? 'Generando...'
-                          : projectDir.trim()
+                          : targetGenDir.trim()
                             ? 'Generar y crear en disco'
                             : 'Generar aplicación'}
                       </span>
@@ -1351,98 +1407,48 @@ export function CodeStudioView({
                 </div>
               </div>
 
-              <div className="lg:col-span-5 rounded-lg bg-[#0B0F14] border border-white/10 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#E6EDF3]">
-                    Estructura de carpetas (opcional)
-                  </span>
-                  <button
-                    type="button"
-                    disabled={generating}
-                    onClick={() => setFolderStructure('')}
-                    className="text-[11px] text-[#8B949E] hover:text-[#F8FAFC] disabled:opacity-50 cursor-pointer"
-                  >
-                    Limpiar
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={builderFolder}
-                    onChange={(e) => setBuilderFolder(e.target.value)}
-                    disabled={generating}
-                    placeholder="Carpeta (ej. Core)"
-                    className="h-8 px-2.5 rounded bg-[#11161D] border border-white/10 font-mono text-xs text-[#F8FAFC] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
-                  />
-                  <input
-                    type="text"
-                    value={builderItem}
-                    onChange={(e) => setBuilderItem(e.target.value)}
-                    disabled={generating}
-                    placeholder="Archivo (ej. Guardian.py)"
-                    className="h-8 px-2.5 rounded bg-[#11161D] border border-white/10 font-mono text-xs text-[#F8FAFC] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
-                  />
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={generating}
-                    onClick={() => appendStructureEntry(false)}
-                    className="h-7 px-2.5 rounded border border-white/12 hover:bg-white/[0.06] disabled:opacity-50 text-[11px] text-[#CBD5E1] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <FolderPlus className="w-3 h-3" />
-                    <span>+ Carpeta</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={generating}
-                    onClick={() => appendStructureEntry(true)}
-                    className="h-7 px-2.5 rounded border border-[#38BDF8]/35 bg-[#38BDF8]/12 hover:bg-[#38BDF8]/20 disabled:opacity-50 text-[11px] text-[#BAE6FD] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <FilePlus2 className="w-3 h-3" />
-                    <span>+ Archivo en carpeta</span>
-                  </button>
-                </div>
-
+              {/* Optional Folder Structure Builder */}
+              <div className="lg:col-span-6 flex flex-col">
+                <label className="block text-xs font-medium text-[#CBD5E1] mb-1.5">
+                  Estructura de carpetas (opcional · una ruta por línea)
+                </label>
                 <textarea
-                  rows={4}
-                  value={folderStructure}
-                  onChange={(e) => setFolderStructure(e.target.value)}
-                  disabled={generating}
-                  placeholder={'Core/Guardian.py\nCore/Permisos.py\nmonitor/cpu.py\nconfiguracion/Guardian.yml'}
-                  spellCheck={false}
-                  className="w-full p-2.5 rounded bg-[#11161D] border border-white/10 font-mono text-[11px] leading-relaxed text-[#7EE787] placeholder:text-[#475569] focus:outline-none focus:border-[#38BDF8] disabled:opacity-60"
+                  rows={7}
+                  value={folderStructureText}
+                  onChange={(e) => setFolderStructureText(e.target.value)}
+                  placeholder={'Core/Guardian.py\nCore/identidad.py\nmonitor/cpu.py\ntests/test_guardian.py\nrequirements.txt'}
+                  className="flex-1 p-3 rounded-lg bg-[#0B0F14] border border-white/12 font-mono text-xs leading-relaxed text-[#7EE787] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
                 />
               </div>
             </div>
 
-            {genProgress && (
-              <div className="rounded-lg bg-[#0B0F14] border border-[#38BDF8]/30 p-3.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2 font-medium text-[#BAE6FD]">
-                    {genProgress.percent < 100 ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#38BDF8]" />
+            {/* Live Progress Bar for App Generator */}
+            {genProgress && (generating || genProgress.percent === 100) && (
+              <div className="rounded-xl bg-[#0D1117] border border-[#38BDF8]/30 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-[#E6EDF3] font-medium">
+                    {generating ? (
+                      <Loader2 className="w-3.5 h-3.5 text-[#38BDF8] animate-spin shrink-0" />
                     ) : (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#3FB950]" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#3FB950] shrink-0" />
                     )}
-                    <span>{genProgress.stage}</span>
+                    <span>
+                      Paso {genProgress.step}/{genProgress.total}: {genProgress.label}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[11px] text-[#94A3B8] tabular-nums">
-                    <span>{genProgress.elapsedSec}s</span>
-                    <span className="text-[#38BDF8] font-semibold">{genProgress.percent}%</span>
-                  </div>
+                  <span className="font-mono text-[11px] text-[#7DD3FC] tabular-nums">
+                    {genProgress.percent}%{generating ? ` · ${genElapsedSec}s` : ''}
+                  </span>
                 </div>
-                <div className="w-full h-2 rounded-full bg-white/8 overflow-hidden">
+                <div className="h-2 w-full rounded-full bg-white/8 overflow-hidden">
                   <div
-                    className={`h-full rounded-full transition-all duration-300 ${
-                      genProgress.percent >= 100 ? 'bg-[#3FB950]' : 'bg-[#38BDF8]'
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      genProgress.percent === 100 ? 'bg-[#3FB950]' : 'bg-[#38BDF8]'
                     }`}
                     style={{ width: `${genProgress.percent}%` }}
                   />
                 </div>
-                <p className="text-xs text-[#94A3B8]">{genProgress.detail}</p>
+                <p className="text-[11.5px] text-[#94A3B8]">{genProgress.detail}</p>
               </div>
             )}
 
@@ -1453,21 +1459,11 @@ export function CodeStudioView({
             <div className="space-y-5">
               <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-4 border-b border-white/8">
                 <div>
-                  <h2 className="font-display text-xl font-semibold text-[#F8FAFC]">
-                    {generatedApp.appName}
-                  </h2>
+                  <h2 className="font-display text-xl font-semibold text-[#F8FAFC]">{generatedApp.appName}</h2>
                   <p className="text-sm text-[#94A3B8] mt-1">{generatedApp.summary}</p>
                   <p className="text-xs text-[#6E7681] mt-1">{generatedApp.stack.join(' · ')}</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void handleMaterializeExisting()}
-                    className="h-9 px-3.5 rounded-lg bg-[#3FB950] hover:bg-[#56D364] text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Wrench className="w-3.5 h-3.5" />
-                    <span>Crear / actualizar en disco</span>
-                  </button>
                   <button
                     type="button"
                     onClick={() => void handleArchiveGeneratedApp()}
@@ -1481,10 +1477,10 @@ export function CodeStudioView({
                     type="button"
                     onClick={() => void handleDownloadProjectZip()}
                     disabled={zipping}
-                    className="h-9 px-4 rounded-lg border border-white/12 hover:bg-white/[0.06] text-[#CBD5E1] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-9 px-4 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FolderArchive className="w-3.5 h-3.5" />
-                    <span>{zipping ? 'Empaquetando...' : 'ZIP'}</span>
+                    <span>{zipping ? 'Empaquetando...' : 'Descargar proyecto (.zip)'}</span>
                   </button>
                 </div>
               </div>
@@ -1512,15 +1508,22 @@ export function CodeStudioView({
                       <p className="text-xs text-[#8B949E] line-clamp-2">{file.description}</p>
                     </button>
                   ))}
+
+                  <div className="pt-4 mt-4 border-t border-white/8">
+                    <p className="text-xs font-medium text-[#8B949E] mb-2">Notas de arquitectura</p>
+                    <ul className="space-y-1.5 text-xs text-[#94A3B8] list-disc pl-4">
+                      {generatedApp.architectureNotes.map((note, idx) => (
+                        <li key={idx}>{note}</li>
+                      ))}
+                    </ul>
+                  </div>
                 </div>
 
                 <div className="lg:col-span-8 rounded-xl bg-[#0D1117] border border-white/10 overflow-hidden flex flex-col">
                   {selectedGenFile && (
                     <>
                       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-white/8 bg-[#11161D]">
-                        <span className="font-mono text-xs text-[#F1F5F9]">
-                          {selectedGenFile.path}
-                        </span>
+                        <span className="font-mono text-xs text-[#F1F5F9]">{selectedGenFile.path}</span>
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
@@ -1556,7 +1559,7 @@ export function CodeStudioView({
             <div className="py-16 text-center rounded-xl border border-dashed border-white/12">
               <FileCode2 className="w-8 h-8 text-[#475569] mx-auto mb-3" />
               <p className="text-sm text-[#94A3B8]">
-                Elige la carpeta destino, define opcionalmente tu estructura a la derecha y pulsa <strong className="text-[#E6EDF3]">Generar y crear en disco</strong>.
+                Elige una carpeta destino o una plantilla, define opcionalmente tu estructura de carpetas y genera tu proyecto completo.
               </p>
             </div>
           )}
