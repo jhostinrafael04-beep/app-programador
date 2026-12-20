@@ -13,6 +13,7 @@ import {
   FolderArchive,
   FolderOpen,
   Info,
+  Package,
   Play,
   Save,
   Sparkles,
@@ -22,7 +23,9 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  buildWorkspaceExeApi,
   generateAppApi,
+  materializeProjectApi,
   openWorkspaceFolderApi,
   optimizeCodeApi,
   postVaultMessageApi,
@@ -50,6 +53,12 @@ interface CodeStudioViewProps {
   onSendToDocs: () => void;
   onActivity: (msg: string) => void;
 }
+
+type DesktopBridge = Window & {
+  panalDesktop?: {
+    selectFolder?: () => Promise<string | null>;
+  };
+};
 
 const LANGUAGES = ['typescript', 'javascript', 'python', 'rust', 'go', 'sql', 'csharp'];
 
@@ -91,7 +100,7 @@ export function CodeStudioView({
 }: CodeStudioViewProps) {
   const [mode, setMode] = useState<'optimizer' | 'generator'>('optimizer');
 
-  // Local Workspace Folder & Disk Editing + Local Tests
+  // Workspace local, pruebas y compilación .exe
   const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState<string>('');
   const [workspacePathInput, setWorkspacePathInput] = useState('');
@@ -106,12 +115,13 @@ export function CodeStudioView({
   const [selectedCheckId, setSelectedCheckId] = useState<string>('');
   const [checkResult, setCheckResult] = useState<WorkspaceCheckResult | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [buildingExe, setBuildingExe] = useState(false);
 
-  // Auto-fix test loop
+  // Bucle automático test + fix
   const [autoFixingLoop, setAutoFixingLoop] = useState(false);
   const [loopStatus, setLoopStatus] = useState<string | null>(null);
 
-  // Optimizer state
+  // Optimizador
   const [focus, setFocus] = useState('Rendimiento algorítmico, seguridad y mantenibilidad');
   const [autoOptimize, setAutoOptimize] = useState(false);
   const [outputView, setOutputView] = useState<'code' | 'diff'>('code');
@@ -124,12 +134,14 @@ export function CodeStudioView({
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
   const lastAutoOptimizedRef = useRef<string>('');
 
-  // Generator state + Right-side Folder Structure Builder
+  // Generador + Estructura derecha + Materializar en disco
   const [appPrompt, setAppPrompt] = useState('');
   const [stack, setStack] = useState('TypeScript + React + Node.js');
   const [folderStructure, setFolderStructure] = useState('');
   const [targetFolder, setTargetFolder] = useState('Core');
   const [newEntryName, setNewEntryName] = useState('');
+  const [targetParentDir, setTargetParentDir] = useState('');
+  const [materializing, setMaterializing] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [generatedApp, setGeneratedApp] = useState<GeneratedAppResult | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
@@ -185,6 +197,29 @@ export function CodeStudioView({
     [onCodeChange, onFileNameChange, onLanguageChange]
   );
 
+  const applyScannedWorkspace = useCallback(
+    async (scan: {
+      rootPath: string;
+      projectName: string;
+      files: WorkspaceFileEntry[];
+      checks: WorkspaceCheckOption[];
+    }) => {
+      setWorkspaceRoot(scan.rootPath);
+      setWorkspaceName(scan.projectName);
+      setWorkspacePathInput(scan.rootPath);
+      setWorkspaceFiles(scan.files);
+      setWorkspaceChecks(scan.checks);
+      setSelectedCheckId(scan.checks[0]?.id ?? '');
+      if (scan.files.length > 0) {
+        await loadFileFromDisk(scan.rootPath, scan.files[0].path);
+      } else {
+        setSelectedWorkspaceFile(null);
+        setDiskSnapshot(null);
+      }
+    },
+    [loadFileFromDisk]
+  );
+
   const openProjectFolder = useCallback(
     async (customPath?: string) => {
       setWorkspaceBusy(true);
@@ -193,38 +228,38 @@ export function CodeStudioView({
       setLoopStatus(null);
       try {
         const scan = await openWorkspaceFolderApi(customPath);
-        setWorkspaceRoot(scan.rootPath);
-        setWorkspaceName(scan.projectName);
-        setWorkspacePathInput(scan.rootPath);
-        setWorkspaceFiles(scan.files);
-        setWorkspaceChecks(scan.checks);
-        setSelectedCheckId(scan.checks[0]?.id ?? '');
+        await applyScannedWorkspace(scan);
         onActivity(`Carpeta abierta: ${scan.projectName} (${scan.files.length} archivos).`);
-        if (scan.files.length > 0) {
-          await loadFileFromDisk(scan.rootPath, scan.files[0].path);
-        } else {
-          setSelectedWorkspaceFile(null);
-          setDiskSnapshot(null);
-        }
       } catch (err) {
         setWorkspaceError(err instanceof Error ? err.message : 'No se pudo abrir la carpeta.');
       } finally {
         setWorkspaceBusy(false);
       }
     },
-    [loadFileFromDisk, onActivity]
+    [applyScannedWorkspace, onActivity]
   );
+
+  const selectFolderNative = async (): Promise<string | null> => {
+    const bridge = (window as DesktopBridge).panalDesktop;
+    if (bridge?.selectFolder) {
+      return bridge.selectFolder();
+    }
+    return null;
+  };
 
   const handleBrowseNativeFolder = async () => {
     setWorkspaceError(null);
-    if (window.panalDesktop?.selectFolder) {
-      const chosen = await window.panalDesktop.selectFolder();
-      if (chosen) {
-        await openProjectFolder(chosen);
-      }
+    const chosen = await selectFolderNative();
+    if (chosen) {
+      await openProjectFolder(chosen);
       return;
     }
     await openProjectFolder(workspacePathInput.trim() || undefined);
+  };
+
+  const handlePickTargetParentDir = async () => {
+    const chosen = await selectFolderNative();
+    if (chosen) setTargetParentDir(chosen);
   };
 
   const handleSaveToDisk = async () => {
@@ -304,6 +339,21 @@ export function CodeStudioView({
       setWorkspaceError(err instanceof Error ? err.message : 'Error en el bucle automático.');
     } finally {
       setAutoFixingLoop(false);
+    }
+  };
+
+  const handleBuildProjectExe = async () => {
+    if (!workspaceRoot) return;
+    setBuildingExe(true);
+    setWorkspaceError(null);
+    try {
+      const res = await buildWorkspaceExeApi(workspaceRoot);
+      setCheckResult(res);
+      onActivity(res.passed ? `EXE compilado en ${workspaceName}.` : 'Error compilando .exe.');
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'No se pudo compilar el .exe.');
+    } finally {
+      setBuildingExe(false);
     }
   };
 
@@ -394,6 +444,36 @@ export function CodeStudioView({
       setGenError(err instanceof Error ? err.message : 'No se pudo generar la aplicación.');
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleCreateProjectInFolder = async () => {
+    if (!generatedApp) return;
+    if (!targetParentDir.trim()) {
+      setGenError('Elige primero en qué carpeta de tu PC crear el proyecto.');
+      return;
+    }
+    setMaterializing(true);
+    setGenError(null);
+    setArchiveNotice(null);
+    try {
+      const scan = await materializeProjectApi(
+        targetParentDir.trim(),
+        generatedApp.appName,
+        generatedApp.files.map((f) => ({ path: f.path, content: f.content }))
+      );
+      setCheckResult(null);
+      setLoopStatus(null);
+      await applyScannedWorkspace(scan);
+      setMode('optimizer');
+      setArchiveNotice(
+        `Proyecto creado en ${scan.rootPath}. Ya puedes correr las pruebas, el bucle automático y compilar .exe.`
+      );
+      onActivity(`Proyecto "${scan.projectName}" creado en disco.`);
+    } catch (err) {
+      setGenError(err instanceof Error ? err.message : 'No se pudo crear la carpeta del proyecto.');
+    } finally {
+      setMaterializing(false);
     }
   };
 
@@ -510,14 +590,14 @@ export function CodeStudioView({
 
   return (
     <div className="p-6 lg:p-8 space-y-6 max-w-[1460px]">
-      {/* Mode Switch Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-white/8">
         <div>
           <h1 className="font-display text-2xl font-semibold text-[#F8FAFC] text-balance">
             Estudio de código
           </h1>
           <p className="text-sm text-[#94A3B8] mt-1">
-            Abre carpetas locales, edita archivo por archivo, ejecuta pruebas reales y crea apps con estructura propia conectado a{' '}
+            Crea proyectos en carpetas locales, edita archivo por archivo, ejecuta pruebas en bucle y compila a{' '}
+            <code className="font-mono text-[#BAE6FD]">.exe</code> conectado a{' '}
             <code className="font-mono text-[#FDE68A]">.panal/</code>.
           </p>
         </div>
@@ -534,7 +614,7 @@ export function CodeStudioView({
                 : 'text-[#94A3B8] hover:text-[#F8FAFC]'
             }`}
           >
-            Editor y optimizador
+            Editor y pruebas
           </button>
           <button
             type="button"
@@ -562,7 +642,7 @@ export function CodeStudioView({
 
       {mode === 'optimizer' ? (
         <div className="space-y-4">
-          {/* Local Folder & Test Runner Bar */}
+          {/* Barra de carpeta local, pruebas y compilación .exe */}
           <div className="rounded-xl border border-white/10 bg-[#11161D] p-4 space-y-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <button
@@ -620,7 +700,7 @@ export function CodeStudioView({
                 </div>
 
                 <div className="flex gap-1.5 overflow-x-auto pb-1">
-                  {filteredWorkspaceFiles.slice(0, 40).map((f) => {
+                  {filteredWorkspaceFiles.slice(0, 50).map((f) => {
                     const active = f.path === selectedWorkspaceFile;
                     return (
                       <button
@@ -639,31 +719,31 @@ export function CodeStudioView({
                   })}
                 </div>
 
-                {workspaceChecks.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-xs text-[#8B949E] inline-flex items-center gap-1">
-                      <Terminal className="w-3.5 h-3.5" />
-                      Pruebas locales:
-                    </span>
-                    {workspaceChecks.map((chk) => (
-                      <button
-                        key={chk.id}
-                        type="button"
-                        disabled={runningCheckId !== null || autoFixingLoop}
-                        onClick={() => void handleRunLocalCheck(chk.id)}
-                        className="h-7 px-2.5 rounded-md border border-white/12 bg-[#0B0F14] hover:bg-white/[0.06] disabled:opacity-50 text-[11px] font-mono text-[#E6EDF3] inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Play className="w-3 h-3 text-[#3FB950]" />
-                        <span>{runningCheckId === chk.id ? 'Ejecutando...' : chk.label}</span>
-                      </button>
-                    ))}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-xs text-[#8B949E] inline-flex items-center gap-1">
+                    <Terminal className="w-3.5 h-3.5" />
+                    Pruebas y compilación:
+                  </span>
+                  {workspaceChecks.map((chk) => (
+                    <button
+                      key={chk.id}
+                      type="button"
+                      disabled={runningCheckId !== null || autoFixingLoop || buildingExe}
+                      onClick={() => void handleRunLocalCheck(chk.id)}
+                      className="h-7 px-2.5 rounded-md border border-white/12 bg-[#0B0F14] hover:bg-white/[0.06] disabled:opacity-50 text-[11px] font-mono text-[#E6EDF3] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Play className="w-3 h-3 text-[#3FB950]" />
+                      <span>{runningCheckId === chk.id ? 'Ejecutando...' : chk.label}</span>
+                    </button>
+                  ))}
+                  {workspaceChecks.length > 0 && (
                     <button
                       type="button"
                       disabled={
                         autoFixingLoop ||
+                        buildingExe ||
                         runningCheckId !== null ||
-                        !selectedWorkspaceFile ||
-                        workspaceChecks.length === 0
+                        !selectedWorkspaceFile
                       }
                       onClick={() =>
                         void handleAutoTestFixLoop(selectedCheckId || workspaceChecks[0].id)
@@ -673,9 +753,18 @@ export function CodeStudioView({
                       <Zap className="w-3 h-3" />
                       <span>{autoFixingLoop ? 'Probando y corrigiendo...' : 'Bucle automático (test + fix)'}</span>
                     </button>
-                    {loopStatus && <span className="text-xs text-[#FDE68A]">{loopStatus}</span>}
-                  </div>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    disabled={buildingExe || autoFixingLoop || runningCheckId !== null}
+                    onClick={handleBuildProjectExe}
+                    className="h-7 px-3 rounded-md border border-[#38BDF8]/40 bg-[#38BDF8]/15 hover:bg-[#38BDF8]/25 disabled:opacity-50 text-[#BAE6FD] text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Package className="w-3 h-3" />
+                    <span>{buildingExe ? 'Compilando .exe...' : 'Compilar .exe'}</span>
+                  </button>
+                  {loopStatus && <span className="text-xs text-[#FDE68A]">{loopStatus}</span>}
+                </div>
 
                 {checkResult && (
                   <div
@@ -695,7 +784,7 @@ export function CodeStudioView({
                         <span className="text-[#F8FAFC]">{checkResult.commandText}</span>
                         <span className="text-[#8B949E]">· {checkResult.durationMs}ms</span>
                       </div>
-                      {!checkResult.passed && selectedWorkspaceFile && (
+                      {!checkResult.passed && selectedWorkspaceFile && checkResult.checkId !== 'exe:build' && (
                         <button
                           type="button"
                           onClick={() =>
@@ -722,7 +811,6 @@ export function CodeStudioView({
             {workspaceError && <p className="text-xs text-[#FFA198]">{workspaceError}</p>}
           </div>
 
-          {/* Controls bar */}
           <div className="flex flex-wrap items-center gap-2.5">
             <input
               type="text"
@@ -779,7 +867,6 @@ export function CodeStudioView({
             </button>
           </div>
 
-          {/* Live local telemetry strip */}
           <div className="rounded-lg border border-white/8 bg-[#0F151D] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="flex flex-wrap items-center gap-5 tabular-nums">
               <span>
@@ -834,7 +921,6 @@ export function CodeStudioView({
             </div>
           )}
 
-          {/* Split Editor */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
             <div className="rounded-xl bg-[#0D1117] border border-white/10 flex flex-col min-h-[430px]">
               <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/8 bg-[#11161D] rounded-t-xl">
@@ -957,7 +1043,7 @@ export function CodeStudioView({
                   <Wand2 className="w-8 h-8 text-[#475569] mb-3" />
                   <p className="text-sm text-[#94A3B8] max-w-xs">
                     Pulsa <strong className="text-[#E6EDF3]">Optimizar ahora</strong> o activa{' '}
-                    <strong className="text-[#E6EDF3]">En vivo</strong> para recibir refactorización, diff línea por línea y mejoras de seguridad.
+                    <strong className="text-[#E6EDF3]">En vivo</strong> para refactorizar, o abre tu proyecto arriba para ejecutar pruebas en bucle.
                   </p>
                 </div>
               )}
@@ -1122,7 +1208,7 @@ export function CodeStudioView({
 
           {generatedApp ? (
             <div className="space-y-5">
-              <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-4 border-b border-white/8">
+              <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4 pb-4 border-b border-white/8">
                 <div>
                   <h2 className="font-display text-xl font-semibold text-[#F8FAFC]">
                     {generatedApp.appName}
@@ -1130,7 +1216,32 @@ export function CodeStudioView({
                   <p className="text-sm text-[#94A3B8] mt-1">{generatedApp.summary}</p>
                   <p className="text-xs text-[#6E7681] mt-1">{generatedApp.stack.join(' · ')}</p>
                 </div>
+
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handlePickTargetParentDir}
+                    className="h-9 px-3 rounded-lg border border-white/12 bg-[#0B0F14] hover:bg-white/[0.06] text-xs text-[#CBD5E1] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8]" />
+                    <span>Elegir carpeta</span>
+                  </button>
+                  <input
+                    type="text"
+                    value={targetParentDir}
+                    onChange={(e) => setTargetParentDir(e.target.value)}
+                    placeholder="Ruta ej: C:\Proyectos"
+                    className="h-9 px-3 rounded-lg bg-[#0B0F14] border border-white/12 font-mono text-xs text-[#E6EDF3] w-48 focus:outline-none focus:border-[#38BDF8]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCreateProjectInFolder}
+                    disabled={materializing}
+                    className="h-9 px-4 rounded-lg bg-[#3FB950] hover:bg-[#56D364] disabled:opacity-55 text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>{materializing ? 'Creando...' : 'Crear en carpeta y probar'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={handleArchiveGeneratedApp}
@@ -1138,16 +1249,16 @@ export function CodeStudioView({
                     className="h-9 px-3.5 rounded-lg border border-[#D97706]/40 bg-[#D97706]/12 hover:bg-[#D97706]/20 text-xs font-medium text-[#FDE68A] inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Archive className="w-3.5 h-3.5" />
-                    <span>Archivar en .panal</span>
+                    <span>Archivar .panal</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleDownloadProjectZip}
                     disabled={zipping}
-                    className="h-9 px-4 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="h-9 px-3.5 rounded-lg bg-[#38BDF8] hover:bg-[#7DD3FC] text-[#0A0E14] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <FolderArchive className="w-3.5 h-3.5" />
-                    <span>{zipping ? 'Empaquetando...' : 'Descargar proyecto (.zip)'}</span>
+                    <span>{zipping ? 'Empaquetando...' : 'Descargar (.zip)'}</span>
                   </button>
                 </div>
               </div>
@@ -1228,7 +1339,7 @@ export function CodeStudioView({
             <div className="py-16 text-center rounded-xl border border-dashed border-white/12">
               <FileCode2 className="w-8 h-8 text-[#475569] mx-auto mb-3" />
               <p className="text-sm text-[#94A3B8]">
-                Elige una plantilla o describe tu sistema a la izquierda y arma tus carpetas a la derecha para descargar todo en ZIP.
+                Describe tu app a la izquierda, define sus carpetas a la derecha, créala directo en tu PC, pruébala en bucle y compílala a <code className="font-mono text-[#BAE6FD]">.exe</code>.
               </p>
             </div>
           )}
