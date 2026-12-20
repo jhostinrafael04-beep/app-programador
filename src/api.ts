@@ -7,6 +7,7 @@ import type {
   VaultFileName,
   VaultFileSummary,
   WorkspaceCheckResult,
+  WorkspaceExeBuildResult,
   WorkspaceScanResult,
 } from './types';
 
@@ -36,7 +37,7 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
       const payload = (await res.json()) as { error?: string };
       if (payload?.error) message = payload.error;
     } catch {
-      // ignore
+      // ignore non-json error body
     }
     throw new Error(message);
   }
@@ -260,55 +261,73 @@ export async function runCliAssistantApi(command: string, contextCode?: string):
   });
 }
 
-export async function openWorkspaceFolderApi(rootPath?: string): Promise<WorkspaceScanResult> {
+export async function pickWorkspaceFolderApi(): Promise<{
+  canceled: boolean;
+  projectDir: string;
+}> {
+  return apiFetch('/api/workspace/pick-folder', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function openWorkspaceApi(projectDir: string): Promise<WorkspaceScanResult> {
   return apiFetch('/api/workspace/open', {
     method: 'POST',
-    body: JSON.stringify({ rootPath: rootPath || '' }),
+    body: JSON.stringify({ projectDir }),
   });
 }
 
 export async function materializeProjectApi(
-  baseDir: string,
-  projectName: string,
+  projectDir: string,
   files: Array<{ path: string; content: string }>
-): Promise<WorkspaceScanResult> {
+): Promise<{
+  projectDir: string;
+  writtenFiles: string[];
+  count: number;
+  scan: WorkspaceScanResult;
+}> {
   return apiFetch('/api/workspace/materialize', {
     method: 'POST',
-    body: JSON.stringify({ baseDir, projectName, files }),
+    body: JSON.stringify({ projectDir, files }),
   });
 }
 
-export async function readWorkspaceFileApi(rootPath: string, filePath: string): Promise<{
-  path: string;
-  content: string;
-  language: string;
-}> {
-  const qs = new URLSearchParams({ root: rootPath, path: filePath });
-  return apiFetch(`/api/workspace/file?${qs.toString()}`);
+export async function readWorkspaceFileApi(
+  projectDir: string,
+  filePath: string
+): Promise<{ path: string; content: string }> {
+  return apiFetch('/api/workspace/file/read', {
+    method: 'POST',
+    body: JSON.stringify({ projectDir, filePath }),
+  });
 }
 
-export async function saveWorkspaceFileApi(
-  rootPath: string,
+export async function writeWorkspaceFileApi(
+  projectDir: string,
   filePath: string,
   content: string
-): Promise<{ path: string; sizeBytes: number }> {
+): Promise<{ path: string; size: number }> {
   return apiFetch('/api/workspace/file', {
     method: 'PUT',
-    body: JSON.stringify({ rootPath, path: filePath, content }),
+    body: JSON.stringify({ projectDir, filePath, content }),
   });
 }
 
-export async function runWorkspaceCheckApi(rootPath: string, checkId: string): Promise<WorkspaceCheckResult> {
+export async function runWorkspaceCheckApi(
+  projectDir: string,
+  checkId: string
+): Promise<WorkspaceCheckResult> {
   return apiFetch('/api/workspace/run-check', {
     method: 'POST',
-    body: JSON.stringify({ rootPath, checkId }),
+    body: JSON.stringify({ projectDir, checkId }),
   });
 }
 
-export async function buildWorkspaceExeApi(rootPath: string): Promise<WorkspaceCheckResult> {
+export async function buildWorkspaceExeApi(projectDir: string): Promise<WorkspaceExeBuildResult> {
   return apiFetch('/api/workspace/build-exe', {
     method: 'POST',
-    body: JSON.stringify({ rootPath }),
+    body: JSON.stringify({ projectDir }),
   });
 }
 
