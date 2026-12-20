@@ -22,28 +22,48 @@ jobs:
         with:
           node-version: 22
 
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate app-programacion icon
+        run: |
+          python -m pip install --upgrade pip pillow
+          python scripts/generate_icon.py --name "app-programacion" --desc "codigo ide dev editor" --out build/icon.ico --png build/icon.png
+
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Build frontend (Vite)
+      - name: Build frontend
         run: npm run build
+        env:
+          VITE_APP_MODE: panaldev
 
-      - name: Bundle backend server (esbuild)
+      - name: Bundle backend
         run: npx esbuild server.ts --bundle --platform=node --target=node20 --format=cjs --external:vite --outfile=dist-server/server.cjs
 
       - name: Install Electron packager
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
+      - name: Set dynamic build version
+        run: npm version 1.0.${{ github.run_number }} --no-git-tag-version
+
       - name: Package app-programacion .exe
         run: npx electron-builder --win --x64 --config electron-builder.json --publish never
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.WIN_CSC_LINK != '' && 'true' || 'false' }}
 
       - name: Upload Windows executables
         uses: actions/upload-artifact@v4
         with:
           name: app-programacion-Windows-EXE
-          path: dist-exe/*.exe
+          path: |
+            dist-exe/*.exe
+            dist-exe/*.blockmap
+            dist-exe/latest*.yml
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -53,6 +73,9 @@ jobs:
           name: app-programacion v1.0.${{ github.run_number }}
           make_latest: "true"
           generate_release_notes: true
-          files: dist-exe/*.exe
+          files: |
+            dist-exe/*.exe
+            dist-exe/*.blockmap
+            dist-exe/latest*.yml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
