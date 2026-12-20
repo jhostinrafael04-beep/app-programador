@@ -11,6 +11,7 @@ import type {
   WorkspaceScanResult,
 } from './types';
 
+// Bearer token lives strictly in memory (never written to localStorage or sessionStorage)
 let sessionToken: string | null = null;
 
 export function setSessionToken(token: string | null): void {
@@ -188,7 +189,7 @@ export async function rotateVaultKeysApi(currentPassword: string, newPassword: s
 export async function generateAppApi(
   prompt: string,
   stack: string,
-  folderStructure?: string
+  folderStructure?: string[]
 ): Promise<GeneratedAppResult> {
   return apiFetch('/api/ai/generate-app', {
     method: 'POST',
@@ -262,12 +263,11 @@ export async function runCliAssistantApi(command: string, contextCode?: string):
 }
 
 export async function pickWorkspaceFolderApi(): Promise<{
-  canceled: boolean;
-  projectDir: string;
+  cancelled: boolean;
+  projectDir?: string;
 }> {
   return apiFetch('/api/workspace/pick-folder', {
     method: 'POST',
-    body: JSON.stringify({}),
   });
 }
 
@@ -281,12 +281,7 @@ export async function openWorkspaceApi(projectDir: string): Promise<WorkspaceSca
 export async function materializeProjectApi(
   projectDir: string,
   files: Array<{ path: string; content: string }>
-): Promise<{
-  projectDir: string;
-  writtenFiles: string[];
-  count: number;
-  scan: WorkspaceScanResult;
-}> {
+): Promise<WorkspaceScanResult> {
   return apiFetch('/api/workspace/materialize', {
     method: 'POST',
     body: JSON.stringify({ projectDir, files }),
@@ -296,7 +291,7 @@ export async function materializeProjectApi(
 export async function readWorkspaceFileApi(
   projectDir: string,
   filePath: string
-): Promise<{ path: string; content: string }> {
+): Promise<{ path: string; content: string; language?: string }> {
   return apiFetch('/api/workspace/file/read', {
     method: 'POST',
     body: JSON.stringify({ projectDir, filePath }),
@@ -307,7 +302,7 @@ export async function writeWorkspaceFileApi(
   projectDir: string,
   filePath: string,
   content: string
-): Promise<{ path: string; size: number }> {
+): Promise<{ path: string; saved: boolean }> {
   return apiFetch('/api/workspace/file', {
     method: 'PUT',
     body: JSON.stringify({ projectDir, filePath, content }),
