@@ -1,16 +1,20 @@
 {
-  "appId": "com.panalcore.programacion",
+  "appId": "com.panal.programacion",
   "productName": "app-programacion",
+  "generateUpdatesFilesForAllChannels": true,
   "extraMetadata": {
     "name": "app-programacion",
     "main": "electron/main.cjs"
   },
   "directories": {
-    "output": "dist-exe"
+    "output": "dist-exe",
+    "buildResources": "build"
   },
   "files": [
     "electron/main.cjs",
     "electron/preload.cjs",
+    "build/icon.ico",
+    "build/icon.png",
     "package.json",
     "!node_modules/**/*"
   ],
@@ -22,9 +26,14 @@
     {
       "from": "dist-server",
       "to": "dist-server"
+    },
+    {
+      "from": "scripts",
+      "to": "scripts"
     }
   ],
   "win": {
+    "icon": "build/icon.ico",
     "target": [
       {
         "target": "nsis",
@@ -41,13 +50,26 @@
     ]
   },
   "nsis": {
+    "guid": "9c3d82f4-6e1b-4a75-8d29-3f0a5c7e9b42",
+    "installerIcon": "build/icon.ico",
+    "uninstallerIcon": "build/icon.ico",
+    "installerHeaderIcon": "build/icon.ico",
     "oneClick": false,
+    "perMachine": false,
     "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
+    "differentialPackage": true,
     "artifactName": "app-programacion-Setup-${version}.exe"
   },
   "portable": {
     "artifactName": "app-programacion-Portable-${version}.exe"
-  }
+  },
+  "publish": [
+    {
+      "provider": "github",
+      "releaseType": "release"
+    }
+  ]
 }
