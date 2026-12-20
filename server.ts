@@ -140,6 +140,44 @@ function pickFolderDialogWindows(): Promise<{ cancelled: boolean; projectDir?: s
   });
 }
 
+function pickIconDialogWindows(): Promise<{ cancelled: boolean; iconPath?: string }> {
+  return new Promise((resolve, reject) => {
+    if (process.platform !== 'win32') {
+      reject(new Error('El selector nativo solo está disponible en Windows; escribe la ruta del icono manualmente.'));
+      return;
+    }
+
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
+      '$dlg.Filter = "Iconos e imágenes (*.ico;*.png;*.jpg;*.jpeg)|*.ico;*.png;*.jpg;*.jpeg|Todos (*.*)|*.*";',
+      '$dlg.Title = "Selecciona el icono personalizado para la aplicación";',
+      'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
+      '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
+      '  Write-Output $dlg.FileName',
+      '}',
+    ].join(' ');
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { windowsHide: true, timeout: 120_000 },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const selected = stdout.trim();
+        if (!selected) {
+          resolve({ cancelled: true });
+          return;
+        }
+        resolve({ cancelled: false, iconPath: selected });
+      }
+    );
+  });
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -589,6 +627,15 @@ async function startServer() {
     }
   });
 
+  app.post('/api/workspace/pick-icon', requireVaultSession, async (_req: AuthedRequest, res) => {
+    try {
+      const result = await pickIconDialogWindows();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error abriendo selector de iconos.' });
+    }
+  });
+
   app.post('/api/workspace/open', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
       const projectDir = pickProjectDir(req.body);
@@ -684,17 +731,19 @@ async function startServer() {
     try {
       const session = req.vaultSession!;
       const projectDir = pickProjectDir(req.body);
+      const customIconPath = typeof req.body?.customIconPath === 'string' ? req.body.customIconPath.trim() : undefined;
+      const description = typeof req.body?.description === 'string' ? req.body.description.trim() : undefined;
       if (!projectDir) {
         res.status(400).json({ error: 'Indica una carpeta de proyecto válida para compilar.' });
         return;
       }
-      const result = await buildWorkspaceExe(projectDir);
+      const result = await buildWorkspaceExe(projectDir, { customIconPath, description });
       appendHistory(session.masterKey, session.salt, {
         action: 'workspace.exe_built',
         actor: session.userName,
         category: 'export',
         detail: result.ok
-          ? `Ejecutable compilado desde ${projectDir}${result.exePath ? ` → ${result.exePath}` : ''}.`
+          ? `Ejecutable compilado desde ${projectDir}${result.exePath ? ` → ${result.exePath}` : ''}${result.iconPath ? ` (icono: ${result.iconPath})` : ''}.`
           : `Fallo compilando .exe en ${projectDir}.`,
       });
       res.json(result);
