@@ -84,13 +84,15 @@ function stopServer() {
 }
 
 function createWindow(port) {
+  const iconPath = path.join(__dirname, '..', 'build', 'icon.ico');
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1080,
     minHeight: 700,
-    backgroundColor: '#0B0F14',
-    title: 'app-programacion — Conectada a Panalcore (.panal)',
+    backgroundColor: '#0A0E14',
+    title: 'app-programacion',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -130,6 +132,7 @@ if (!singleInstance) {
       const port = await findFreePort();
       const serverEntry = resolveBundledPath(path.join('dist-server', 'server.cjs'));
       const distDir = resolveBundledPath('dist');
+      const scriptsDir = resolveBundledPath('scripts');
       const dataDir = path.join(app.getPath('appData'), 'Panalcore');
 
       if (!fs.existsSync(serverEntry)) {
@@ -147,8 +150,9 @@ if (!singleInstance) {
           PORT: String(port),
           PANAL_DATA_DIR: dataDir,
           PANAL_DIST_DIR: distDir,
-          PANAL_EXEC_PATH: app.isPackaged ? process.execPath : '',
+          PANAL_SCRIPTS_DIR: scriptsDir,
           PANAL_STRICT_COMPANIONS: app.isPackaged ? '1' : '0',
+          PANAL_EXEC_PATH: app.isPackaged ? process.execPath : '',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
