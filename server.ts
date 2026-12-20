@@ -39,9 +39,11 @@ import {
   suggestArchitecture,
 } from './server/gemini.ts';
 import {
+  buildWorkspaceExe,
   readWorkspaceFile,
   runWorkspaceCheck,
   scanWorkspaceProject,
+  writeGeneratedProjectToDisk,
   writeWorkspaceFile,
 } from './server/workspace.ts';
 
@@ -59,7 +61,6 @@ async function startServer() {
     next();
   });
 
-  // --- Salud y estado del puente .panal/ ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'app-programacion' });
   });
@@ -73,7 +74,6 @@ async function startServer() {
     });
   });
 
-  // --- Sesión conectada a .panal/ de Panalcore ---
   app.post('/api/vault/session', (_req, res) => {
     try {
       const { masterKey, salt, identity } = ensureAutoWorkspaceVault();
@@ -111,7 +111,6 @@ async function startServer() {
     res.json({ locked: true });
   });
 
-  // --- Lectura y escritura sobre .panal/ ---
   app.get('/api/vault/summary', requireVaultSession, (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
@@ -265,7 +264,6 @@ async function startServer() {
     }
   });
 
-  // --- Verificación de permisos en .panal/permisos.dat ---
   function requireScope(scope: keyof PermissionMatrix['scopes'], label: string) {
     return (req: AuthedRequest, res: express.Response, next: express.NextFunction) => {
       try {
@@ -284,7 +282,6 @@ async function startServer() {
     };
   }
 
-  // --- Rutas de Ingeniería con IA (conectadas vía .panal/) ---
   app.post('/api/ai/generate-app', requireVaultSession, requireScope('codeOptimization', 'Optimizar código / generar apps'), async (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
@@ -479,7 +476,7 @@ async function startServer() {
     }
   });
 
-  // --- Carpetas locales, edición archivo por archivo y pruebas reales ---
+  // --- Carpetas locales, materializar proyectos, pruebas reales y compilar .exe ---
   app.post('/api/workspace/open', requireVaultSession, (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
@@ -497,6 +494,30 @@ async function startServer() {
       res.json(scanned);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo abrir la carpeta.' });
+    }
+  });
+
+  app.post('/api/workspace/materialize', requireVaultSession, requireScope('vaultWrite', 'Crear proyecto en disco'), (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const baseDir = typeof req.body?.baseDir === 'string' ? req.body.baseDir.trim() : '';
+      const projectName = typeof req.body?.projectName === 'string' ? req.body.projectName.trim() : 'proyecto-panal';
+      const files = Array.isArray(req.body?.files) ? req.body.files : [];
+      if (!baseDir || files.length === 0) {
+        res.status(400).json({ error: 'Indica la carpeta destino y los archivos a crear.' });
+        return;
+      }
+
+      const scanned = writeGeneratedProjectToDisk(baseDir, projectName, files);
+      appendHistory(session.masterKey, session.salt, {
+        action: 'workspace.materialized',
+        actor: 'app-programacion',
+        category: 'code',
+        detail: `Proyecto "${scanned.projectName}" creado en disco (${scanned.files.length} archivos).`,
+      });
+      res.json(scanned);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo crear el proyecto en disco.' });
     }
   });
 
@@ -551,7 +572,23 @@ async function startServer() {
     }
   });
 
-  // --- Frontend Vite / Estático ---
+  app.post('/api/workspace/build-exe', requireVaultSession, requireScope('exePackaging', 'Compilar proyecto a .exe'), async (req: AuthedRequest, res) => {
+    try {
+      const session = req.vaultSession!;
+      const rootPath = typeof req.body?.rootPath === 'string' ? req.body.rootPath : '';
+      const result = await buildWorkspaceExe(rootPath);
+      appendHistory(session.masterKey, session.salt, {
+        action: 'workspace.exe_built',
+        actor: 'app-programacion',
+        category: 'export',
+        detail: `${result.commandText}: ${result.passed ? 'OK' : `FALLO (${result.exitCode})`}`,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo compilar el .exe.' });
+    }
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
