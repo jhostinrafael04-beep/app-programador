@@ -240,7 +240,13 @@ async function findPythonEntrypoint(rootDir: string, files: WorkspaceFileEntry[]
     if (!f.path.toLowerCase().endsWith('.py')) return false;
     const lower = f.path.toLowerCase();
     const base = path.posix.basename(lower);
-    if (lower.startsWith('tests/') || lower.includes('/tests/') || base.startsWith('test_') || base.endsWith('_test.py') || base === 'conftest.py') {
+    if (
+      lower.startsWith('tests/') ||
+      lower.includes('/tests/') ||
+      base.startsWith('test_') ||
+      base.endsWith('_test.py') ||
+      base === 'conftest.py'
+    ) {
       return false;
     }
     return true;
@@ -358,7 +364,7 @@ async function inspectExeCapability(
   };
 }
 
-export async function scanWorkspace(projectDir: string): Promise<WorkspaceScanResult> {
+export async function scanWorkspaceProject(projectDir: string): Promise<WorkspaceScanResult> {
   const rootDir = normalizeRootDir(projectDir);
   if (!fsSync.existsSync(rootDir)) {
     throw new Error(`La carpeta no existe en disco: ${rootDir}`);
@@ -382,11 +388,28 @@ export async function scanWorkspace(projectDir: string): Promise<WorkspaceScanRe
   };
 }
 
-export async function materializeWorkspace(
-  projectDir: string,
-  files: Array<{ path: string; content: string }>
+export const scanWorkspace = scanWorkspaceProject;
+
+export async function writeGeneratedProjectToDisk(
+  projectDirOrOpts:
+    | string
+    | {
+        projectDir?: string;
+        targetDir?: string;
+        files?: Array<{ path: string; content: string }>;
+      },
+  maybeFiles?: Array<{ path: string; content: string }>
 ): Promise<WorkspaceScanResult> {
-  const rootDir = normalizeRootDir(projectDir);
+  const rawDir =
+    typeof projectDirOrOpts === 'string'
+      ? projectDirOrOpts
+      : projectDirOrOpts?.projectDir || projectDirOrOpts?.targetDir || '';
+  const files =
+    typeof projectDirOrOpts === 'string'
+      ? maybeFiles || []
+      : projectDirOrOpts?.files || maybeFiles || [];
+
+  const rootDir = normalizeRootDir(rawDir);
   await fs.mkdir(rootDir, { recursive: true });
 
   for (const file of files) {
@@ -395,8 +418,10 @@ export async function materializeWorkspace(
     await fs.writeFile(fullPath, file.content ?? '', 'utf8');
   }
 
-  return scanWorkspace(rootDir);
+  return scanWorkspaceProject(rootDir);
 }
+
+export const materializeWorkspace = writeGeneratedProjectToDisk;
 
 export async function readWorkspaceFile(
   projectDir: string,
