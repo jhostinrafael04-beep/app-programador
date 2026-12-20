@@ -36,7 +36,7 @@ async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
       const payload = (await res.json()) as { error?: string };
       if (payload?.error) message = payload.error;
     } catch {
-      // ignore non-json error body
+      // ignore
     }
     throw new Error(message);
   }
@@ -267,6 +267,17 @@ export async function openWorkspaceFolderApi(rootPath?: string): Promise<Workspa
   });
 }
 
+export async function materializeProjectApi(
+  baseDir: string,
+  projectName: string,
+  files: Array<{ path: string; content: string }>
+): Promise<WorkspaceScanResult> {
+  return apiFetch('/api/workspace/materialize', {
+    method: 'POST',
+    body: JSON.stringify({ baseDir, projectName, files }),
+  });
+}
+
 export async function readWorkspaceFileApi(rootPath: string, filePath: string): Promise<{
   path: string;
   content: string;
@@ -291,6 +302,13 @@ export async function runWorkspaceCheckApi(rootPath: string, checkId: string): P
   return apiFetch('/api/workspace/run-check', {
     method: 'POST',
     body: JSON.stringify({ rootPath, checkId }),
+  });
+}
+
+export async function buildWorkspaceExeApi(rootPath: string): Promise<WorkspaceCheckResult> {
+  return apiFetch('/api/workspace/build-exe', {
+    method: 'POST',
+    body: JSON.stringify({ rootPath }),
   });
 }
 
