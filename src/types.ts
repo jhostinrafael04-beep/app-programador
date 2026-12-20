@@ -134,7 +134,9 @@ export interface VaultFileDetail {
 
 export interface WorkspaceFileEntry {
   path: string;
+  name?: string;
   size: number;
+  language: string;
 }
 
 export interface WorkspaceCheckOption {
@@ -145,7 +147,9 @@ export interface WorkspaceCheckOption {
 
 export interface WorkspaceScanResult {
   projectDir: string;
+  rootDir?: string;
   projectName: string;
+  name?: string;
   files: WorkspaceFileEntry[];
   checks: WorkspaceCheckOption[];
   canBuildExe: boolean;
@@ -154,21 +158,16 @@ export interface WorkspaceScanResult {
 
 export interface WorkspaceCheckResult {
   ok: boolean;
-  checkId: string;
-  command: string;
   exitCode: number;
-  stdout: string;
-  stderr: string;
+  command: string;
+  output: string;
   durationMs: number;
 }
 
 export interface WorkspaceExeBuildResult {
   ok: boolean;
   command: string;
-  exitCode: number;
-  stdout: string;
-  stderr: string;
+  output: string;
+  exePath?: string;
   durationMs: number;
-  outputDir?: string;
-  artifacts?: string[];
 }
