@@ -1,5 +1,4 @@
-import fs from 'node:fs/promises';
-import fsSync from 'node:fs';
+import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type {
@@ -106,12 +105,12 @@ function detectLanguage(filePath: string): string {
   }
 }
 
-async function collectFiles(rootDir: string): Promise<WorkspaceFileEntry[]> {
+function collectFilesSync(rootDir: string): WorkspaceFileEntry[] {
   const entries: WorkspaceFileEntry[] = [];
 
-  async function walk(currentDir: string) {
+  function walk(currentDir: string) {
     if (entries.length >= MAX_FILES_SCAN) return;
-    const dirents = await fs.readdir(currentDir, { withFileTypes: true });
+    const dirents = fs.readdirSync(currentDir, { withFileTypes: true });
     dirents.sort((a, b) => {
       if (a.isDirectory() && !b.isDirectory()) return -1;
       if (!a.isDirectory() && b.isDirectory()) return 1;
@@ -124,11 +123,11 @@ async function collectFiles(rootDir: string): Promise<WorkspaceFileEntry[]> {
         if (IGNORED_DIRS.has(dirent.name) || dirent.name.startsWith('.')) {
           continue;
         }
-        await walk(path.join(currentDir, dirent.name));
+        walk(path.join(currentDir, dirent.name));
       } else if (dirent.isFile()) {
         const full = path.join(currentDir, dirent.name);
         const rel = path.relative(rootDir, full).replace(/\\/g, '/');
-        const stat = await fs.stat(full);
+        const stat = fs.statSync(full);
         if (stat.size <= MAX_TEXT_FILE_BYTES) {
           entries.push({
             path: rel,
@@ -141,7 +140,7 @@ async function collectFiles(rootDir: string): Promise<WorkspaceFileEntry[]> {
     }
   }
 
-  await walk(rootDir);
+  walk(rootDir);
   return entries;
 }
 
@@ -236,7 +235,7 @@ interface PythonEntrypointInfo {
   usesRelativeImports: boolean;
 }
 
-async function findPythonEntrypoint(rootDir: string, files: WorkspaceFileEntry[]): Promise<PythonEntrypointInfo | null> {
+function findPythonEntrypointSync(rootDir: string, files: WorkspaceFileEntry[]): PythonEntrypointInfo | null {
   const pyFiles = files.filter((f) => {
     if (!f.path.toLowerCase().endsWith('.py')) return false;
     const lower = f.path.toLowerCase();
@@ -261,7 +260,7 @@ async function findPythonEntrypoint(rootDir: string, files: WorkspaceFileEntry[]
     const full = path.join(rootDir, file.path);
     let content = '';
     try {
-      content = await fs.readFile(full, 'utf8');
+      content = fs.readFileSync(full, 'utf8');
     } catch {
       continue;
     }
@@ -310,12 +309,12 @@ async function findPythonEntrypoint(rootDir: string, files: WorkspaceFileEntry[]
 
 function detectChecks(rootDir: string, files: WorkspaceFileEntry[]): WorkspaceCheckOption[] {
   const checks: WorkspaceCheckOption[] = [];
-  const hasPkgJson = fsSync.existsSync(path.join(rootDir, 'package.json'));
+  const hasPkgJson = fs.existsSync(path.join(rootDir, 'package.json'));
   const hasPy = files.some((f) => f.language === 'python');
 
   if (hasPkgJson) {
     try {
-      const pkg = JSON.parse(fsSync.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+      const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
       const scripts = pkg?.scripts || {};
       if (scripts.test && !String(scripts.test).includes('no test specified')) {
         checks.push({ id: 'npm-test', label: 'npm test', command: 'npm test' });
@@ -339,11 +338,11 @@ function detectChecks(rootDir: string, files: WorkspaceFileEntry[]): WorkspaceCh
   return checks;
 }
 
-async function inspectExeCapability(
+function inspectExeCapabilitySync(
   rootDir: string,
   files: WorkspaceFileEntry[]
-): Promise<{ canBuildExe: boolean; exeHint: string }> {
-  const hasElectronBuilder = fsSync.existsSync(path.join(rootDir, 'electron-builder.json'));
+): { canBuildExe: boolean; exeHint: string } {
+  const hasElectronBuilder = fs.existsSync(path.join(rootDir, 'electron-builder.json'));
   if (hasElectronBuilder) {
     return {
       canBuildExe: true,
@@ -351,7 +350,7 @@ async function inspectExeCapability(
     };
   }
 
-  const pyEntry = await findPythonEntrypoint(rootDir, files);
+  const pyEntry = findPythonEntrypointSync(rootDir, files);
   if (pyEntry) {
     return {
       canBuildExe: true,
@@ -365,19 +364,19 @@ async function inspectExeCapability(
   };
 }
 
-export async function scanWorkspaceProject(projectDir: string): Promise<WorkspaceScanResult> {
+export function scanWorkspaceProject(projectDir: string): WorkspaceScanResult {
   const rootDir = normalizeRootDir(projectDir);
-  if (!fsSync.existsSync(rootDir)) {
+  if (!fs.existsSync(rootDir)) {
     throw new Error(`La carpeta no existe en disco: ${rootDir}`);
   }
-  const stat = await fs.stat(rootDir);
+  const stat = fs.statSync(rootDir);
   if (!stat.isDirectory()) {
     throw new Error(`La ruta no es una carpeta: ${rootDir}`);
   }
 
-  const files = await collectFiles(rootDir);
+  const files = collectFilesSync(rootDir);
   const checks = detectChecks(rootDir, files);
-  const { canBuildExe, exeHint } = await inspectExeCapability(rootDir, files);
+  const { canBuildExe, exeHint } = inspectExeCapabilitySync(rootDir, files);
   const name = path.basename(rootDir) || rootDir;
 
   return {
@@ -394,7 +393,7 @@ export async function scanWorkspaceProject(projectDir: string): Promise<Workspac
 
 export const scanWorkspace = scanWorkspaceProject;
 
-export async function writeGeneratedProjectToDisk(
+export function writeGeneratedProjectToDisk(
   projectDirOrOpts:
     | string
     | {
@@ -405,7 +404,7 @@ export async function writeGeneratedProjectToDisk(
       },
   maybeFilesOrFolder?: Array<{ path: string; content: string }> | string,
   maybeFilesThird?: Array<{ path: string; content: string }>
-): Promise<WorkspaceScanResult> {
+): WorkspaceScanResult {
   let rawDir = '';
   let files: Array<{ path: string; content: string }> = [];
 
@@ -423,12 +422,12 @@ export async function writeGeneratedProjectToDisk(
   }
 
   const rootDir = normalizeRootDir(rawDir);
-  await fs.mkdir(rootDir, { recursive: true });
+  fs.mkdirSync(rootDir, { recursive: true });
 
   for (const file of files) {
     const { fullPath } = resolveSafePath(rootDir, file.path);
-    await fs.mkdir(path.dirname(fullPath), { recursive: true });
-    await fs.writeFile(fullPath, file.content ?? '', 'utf8');
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, file.content ?? '', 'utf8');
   }
 
   return scanWorkspaceProject(rootDir);
@@ -436,13 +435,13 @@ export async function writeGeneratedProjectToDisk(
 
 export const materializeWorkspace = writeGeneratedProjectToDisk;
 
-export async function readWorkspaceFile(
+export function readWorkspaceFile(
   projectDir: string,
   relativePath: string
-): Promise<{ path: string; name: string; content: string; language: string }> {
+): { path: string; name: string; content: string; language: string } {
   const rootDir = normalizeRootDir(projectDir);
   const { safeRel, fullPath } = resolveSafePath(rootDir, relativePath);
-  const content = await fs.readFile(fullPath, 'utf8');
+  const content = fs.readFileSync(fullPath, 'utf8');
   return {
     path: safeRel,
     name: path.posix.basename(safeRel),
@@ -451,15 +450,15 @@ export async function readWorkspaceFile(
   };
 }
 
-export async function writeWorkspaceFile(
+export function writeWorkspaceFile(
   projectDir: string,
   relativePath: string,
   content: string
-): Promise<{ path: string; saved: boolean }> {
+): { path: string; saved: boolean } {
   const rootDir = normalizeRootDir(projectDir);
   const { safeRel, fullPath } = resolveSafePath(rootDir, relativePath);
-  await fs.mkdir(path.dirname(fullPath), { recursive: true });
-  await fs.writeFile(fullPath, content ?? '', 'utf8');
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, content ?? '', 'utf8');
   return { path: safeRel, saved: true };
 }
 
@@ -487,7 +486,7 @@ export async function runWorkspaceCheck(
     return { ...res, command: `${pyCmd} -m pytest` };
   }
   if (checkId === 'py-compile') {
-    const files = await collectFiles(rootDir);
+    const files = collectFilesSync(rootDir);
     const pyFiles = files.filter((f) => f.language === 'python').map((f) => f.path);
     if (pyFiles.length === 0) {
       return {
@@ -508,9 +507,9 @@ export async function runWorkspaceCheck(
 
 export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceExeBuildResult> {
   const rootDir = normalizeRootDir(projectDir);
-  const files = await collectFiles(rootDir);
+  const files = collectFilesSync(rootDir);
 
-  const hasElectronBuilder = fsSync.existsSync(path.join(rootDir, 'electron-builder.json'));
+  const hasElectronBuilder = fs.existsSync(path.join(rootDir, 'electron-builder.json'));
   if (hasElectronBuilder) {
     const buildRes = await runCommand('npm', ['run', 'build'], rootDir, 300_000);
     if (!buildRes.ok) {
@@ -531,7 +530,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
     };
   }
 
-  const pyEntry = await findPythonEntrypoint(rootDir, files);
+  const pyEntry = findPythonEntrypointSync(rootDir, files);
   if (!pyEntry) {
     return {
       ok: false,
@@ -568,7 +567,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
   const dataDirs = new Set<string>();
   for (const candidate of ['configuracion', 'config', 'assets', 'data']) {
     const candidatePath = path.join(rootDir, candidate);
-    if (fsSync.existsSync(candidatePath) && fsSync.statSync(candidatePath).isDirectory()) {
+    if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isDirectory()) {
       dataDirs.add(candidate);
     }
   }
@@ -609,7 +608,7 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
         `runpy.run_module(${JSON.stringify(pyEntry.moduleName)}, run_name="__main__")`,
         '',
       ].join('\n');
-      await fs.writeFile(tempEntryPath, wrapperCode, 'utf8');
+      fs.writeFileSync(tempEntryPath, wrapperCode, 'utf8');
       targetScript = '_pyinstaller_entry.py';
     }
 
@@ -621,12 +620,16 @@ export async function buildWorkspaceExe(projectDir: string): Promise<WorkspaceEx
       ok: res.ok,
       command: `${pyCmd} ${pyArgs.join(' ')}`,
       output: res.output,
-      exePath: res.ok && fsSync.existsSync(expectedExe) ? expectedExe : undefined,
+      exePath: res.ok && fs.existsSync(expectedExe) ? expectedExe : undefined,
       durationMs: res.durationMs,
     };
   } finally {
-    if (tempEntryPath && fsSync.existsSync(tempEntryPath)) {
-      await fs.unlink(tempEntryPath).catch(() => {});
+    if (tempEntryPath && fs.existsSync(tempEntryPath)) {
+      try {
+        fs.unlinkSync(tempEntryPath);
+      } catch {
+        // ignore cleanup error
+      }
     }
   }
 }
