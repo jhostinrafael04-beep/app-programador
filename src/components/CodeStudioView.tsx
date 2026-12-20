@@ -13,6 +13,7 @@ import {
   FolderArchive,
   FolderOpen,
   FolderPlus,
+  Image as ImageIcon,
   Info,
   Loader2,
   Package,
@@ -21,11 +22,12 @@ import {
   Sparkles,
   Wand2,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react';
 import {
-  buildWorkspaceExeApi,
   generateAppApi,
+  getSessionToken,
   materializeProjectApi,
   openWorkspaceApi,
   optimizeCodeApi,
@@ -63,6 +65,8 @@ interface ProgressState {
   label: string;
   detail: string;
 }
+
+type ExeBuildResultWithIcon = WorkspaceExeBuildResult & { iconPath?: string };
 
 const LANGUAGES = ['typescript', 'javascript', 'python', 'yaml', 'json', 'rust', 'go', 'sql', 'csharp', 'text'];
 
@@ -123,6 +127,31 @@ const APP_PRESETS = [
   },
 ];
 
+async function authedJsonPost<T>(url: string, body?: unknown): Promise<T> {
+  const headers = new Headers();
+  headers.set('Content-Type', 'application/json');
+  const token = getSessionToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body ?? {}),
+  });
+  if (!res.ok) {
+    let message = `Error ${res.status}`;
+    try {
+      const payload = (await res.json()) as { error?: string };
+      if (payload?.error) message = payload.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(message);
+  }
+  return res.json() as Promise<T>;
+}
+
 export function CodeStudioView({
   activeCode,
   activeLanguage,
@@ -145,13 +174,15 @@ export function CodeStudioView({
   const [dirty, setDirty] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
 
-  // Checks, Auto-fix loop & Exe compilation
+  // Checks, Auto-fix loop, custom icon & Exe compilation
   const [runningCheckId, setRunningCheckId] = useState<string | null>(null);
   const [checkResult, setCheckResult] = useState<WorkspaceCheckResult | null>(null);
   const [autoFixing, setAutoFixing] = useState(false);
   const [autoFixStatus, setAutoFixStatus] = useState<string | null>(null);
+  const [customIconPath, setCustomIconPath] = useState('');
+  const [lastGenDescription, setLastGenDescription] = useState('');
   const [buildingExe, setBuildingExe] = useState(false);
-  const [exeBuildResult, setExeBuildResult] = useState<WorkspaceExeBuildResult | null>(null);
+  const [exeBuildResult, setExeBuildResult] = useState<ExeBuildResultWithIcon | null>(null);
 
   // Optimizer state
   const [focus, setFocus] = useState('Rendimiento algorítmico, seguridad y mantenibilidad');
@@ -343,6 +374,18 @@ export function CodeStudioView({
     }
   };
 
+  const handlePickCustomIcon = async () => {
+    setWorkspaceError(null);
+    try {
+      const res = await authedJsonPost<{ cancelled: boolean; iconPath?: string }>('/api/workspace/pick-icon');
+      if (res.cancelled || !res.iconPath) return;
+      setCustomIconPath(res.iconPath);
+      onActivity(`Icono personalizado seleccionado: ${res.iconPath}`);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'No se pudo abrir el selector de iconos.');
+    }
+  };
+
   const handleSaveWorkspaceFile = async () => {
     if (!workspace || !activeWorkspaceFile) return;
     setSavingFile(true);
@@ -447,11 +490,15 @@ export function CodeStudioView({
     setWorkspaceError(null);
     setExeBuildResult(null);
     try {
-      const res = await buildWorkspaceExeApi(workspace.projectDir);
+      const res = await authedJsonPost<ExeBuildResultWithIcon>('/api/workspace/build-exe', {
+        projectDir: workspace.projectDir,
+        customIconPath: customIconPath.trim() || undefined,
+        description: lastGenDescription.trim() || undefined,
+      });
       setExeBuildResult(res);
       onActivity(
         res.ok
-          ? `Compilación .exe completada${res.exePath ? `: ${res.exePath}` : '.'}`
+          ? `Compilación .exe completada${res.exePath ? `: ${res.exePath}` : '.'}${res.iconPath ? ` (icono: ${res.iconPath})` : ''}`
           : 'Falló la compilación a .exe.'
       );
     } catch (err) {
@@ -606,6 +653,7 @@ export function CodeStudioView({
       window.clearTimeout(timerStep3);
 
       setGeneratedApp(result);
+      setLastGenDescription(`${result.appName} ${appPrompt.trim()} ${result.summary}`);
       setSelectedFileIdx(0);
 
       if (hasTargetDir) {
@@ -779,7 +827,7 @@ export function CodeStudioView({
           </h1>
           <p className="text-sm text-[#94A3B8] mt-1">
             Edición local en disco, pruebas automáticas con bucle de corrección y compilación directa a{' '}
-            <code className="font-mono text-[#FDE68A]">.exe</code>.
+            <code className="font-mono text-[#FDE68A]">.exe</code> con icono automático o personalizado.
           </p>
         </div>
         <div className="inline-flex items-center p-1 rounded-lg bg-[#11161D] border border-white/8 shrink-0">
@@ -905,6 +953,35 @@ export function CodeStudioView({
                   })}
                 </div>
 
+                {/* Optional Custom Icon Picker Row */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handlePickCustomIcon()}
+                    className="h-8 px-3 rounded-lg bg-[#0B0F14] hover:bg-white/[0.06] border border-white/12 text-xs text-[#CBD5E1] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-[#38BDF8]" />
+                    <span>Buscar icono</span>
+                  </button>
+                  <input
+                    type="text"
+                    value={customIconPath}
+                    onChange={(e) => setCustomIconPath(e.target.value)}
+                    placeholder="Icono personalizado (.ico / .png) — déjalo vacío para generar icono automático según la app"
+                    className="flex-1 min-w-[240px] h-8 px-2.5 rounded-md bg-[#0B0F14] border border-white/10 font-mono text-[11.5px] text-[#E6EDF3] placeholder:text-[#64748B] focus:outline-none focus:border-[#38BDF8]"
+                  />
+                  {customIconPath && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomIconPath('')}
+                      title="Quitar icono personalizado (volver a automático)"
+                      className="h-8 px-2 rounded-md border border-white/10 hover:bg-white/[0.06] text-[#94A3B8] hover:text-[#F8FAFC] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <span className="text-xs text-[#8B949E]">&gt;_ Pruebas y compilación:</span>
                   {workspace.checks.map((chk) => (
@@ -995,6 +1072,11 @@ export function CodeStudioView({
                         ? `✓ Ejecutable generado (${exeBuildResult.durationMs}ms)${exeBuildResult.exePath ? `: ${exeBuildResult.exePath}` : ''}`
                         : `✕ Error compilando .exe (${exeBuildResult.command})`}
                     </div>
+                    {exeBuildResult.iconPath && (
+                      <div className="text-[11px] text-[#7EE787]">
+                        ✓ Icono incrustado: {exeBuildResult.iconPath}
+                      </div>
+                    )}
                     <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-[11.5px] text-[#E6EDF3]">
                       {exeBuildResult.output}
                     </pre>
