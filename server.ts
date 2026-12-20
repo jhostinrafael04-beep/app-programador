@@ -47,7 +47,6 @@ import {
   runCliAssistant,
   suggestArchitecture,
 } from './server/gemini.ts';
-import { buildEncryptedVaultZip, buildWindowsExeKitZip } from './server/exePackager.ts';
 import {
   buildWorkspaceExe,
   readWorkspaceFile,
@@ -926,42 +925,6 @@ async function startServer() {
       res.json({ output });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Error en consola inteligente.' });
-    }
-  });
-
-  app.get('/api/export/panal-zip', requireVaultSession, requireScope('exportBackup', 'Exportar respaldo .panal'), async (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const buffer = await buildEncryptedVaultZip();
-      appendHistory(session.masterKey, session.salt, {
-        action: 'export.panal_backup',
-        actor: session.userName,
-        category: 'export',
-        detail: 'Respaldo ZIP cifrado de .panal descargado.',
-      });
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', 'attachment; filename="panalcore-boveda-cifrada.zip"');
-      res.send(buffer);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Error exportando bóveda .panal.' });
-    }
-  });
-
-  app.get('/api/export/windows-exe-kit', requireVaultSession, requireScope('exePackaging', 'Empaquetar para Windows (.exe)'), async (req: AuthedRequest, res) => {
-    try {
-      const session = req.vaultSession!;
-      const buffer = await buildWindowsExeKitZip();
-      appendHistory(session.masterKey, session.salt, {
-        action: 'export.windows_exe_kit',
-        actor: session.userName,
-        category: 'export',
-        detail: 'Kit de compilación Windows Electron (.exe) descargado.',
-      });
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader('Content-Disposition', 'attachment; filename="panalcore-windows-exe-kit.zip"');
-      res.send(buffer);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Error generando paquete Windows .exe.' });
     }
   });
 
