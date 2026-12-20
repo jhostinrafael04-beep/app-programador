@@ -3,7 +3,7 @@ import dotenv from 'dotenv';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
   VAULT_FILES,
   appendHistory,
@@ -49,17 +49,17 @@ import {
 } from './server/gemini.ts';
 import {
   buildWorkspaceExe,
+  materializeWorkspace,
   readWorkspaceFile,
   runWorkspaceCheck,
-  scanWorkspaceProject,
-  writeGeneratedProjectToDisk,
+  scanWorkspace,
   writeWorkspaceFile,
 } from './server/workspace.ts';
 
-if (process.env.PANAL_DATA_DIR) {
-  const dataEnvPath = path.join(path.resolve(process.env.PANAL_DATA_DIR), '.env');
+if (!process.env.GEMINI_API_KEY && process.env.PANAL_DATA_DIR) {
+  const dataEnvPath = path.join(process.env.PANAL_DATA_DIR, '.env');
   if (fs.existsSync(dataEnvPath)) {
-    dotenv.config({ path: dataEnvPath, override: false });
+    dotenv.config({ path: dataEnvPath });
   }
 }
 
@@ -67,17 +67,19 @@ const PORT = Number(process.env.PORT || 3001);
 const isProduction = process.env.NODE_ENV === 'production';
 
 function pickProjectDir(body: Record<string, unknown> | undefined): string {
+  if (!body || typeof body !== 'object') return '';
   const candidates = [
-    body?.projectDir,
-    body?.dirPath,
-    body?.folderPath,
-    body?.targetDir,
-    body?.dir,
-    body?.path,
+    body.projectDir,
+    body.rootDir,
+    body.dirPath,
+    body.folderPath,
+    body.targetDir,
+    body.dir,
+    body.path,
   ];
-  for (const value of candidates) {
-    if (typeof value === 'string') {
-      const trimmed = value.trim();
+  for (const val of candidates) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
       if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') {
         return trimmed;
       }
@@ -87,10 +89,11 @@ function pickProjectDir(body: Record<string, unknown> | undefined): string {
 }
 
 function pickRelativeFilePath(body: Record<string, unknown> | undefined): string {
-  const candidates = [body?.filePath, body?.relativePath, body?.file, body?.path];
-  for (const value of candidates) {
-    if (typeof value === 'string') {
-      const trimmed = value.trim();
+  if (!body || typeof body !== 'object') return '';
+  const candidates = [body.filePath, body.relativePath, body.file, body.path];
+  for (const val of candidates) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
       if (trimmed && trimmed !== 'undefined' && trimmed !== 'null') {
         return trimmed;
       }
@@ -99,50 +102,48 @@ function pickRelativeFilePath(body: Record<string, unknown> | undefined): string
   return '';
 }
 
-function pickWindowsFolder(): Promise<string | null> {
-  if (process.platform !== 'win32') {
-    return Promise.resolve(null);
-  }
+function pickFolderDialogWindows(): Promise<{ cancelled: boolean; projectDir?: string }> {
   return new Promise((resolve, reject) => {
-    const script = [
+    if (process.platform !== 'win32') {
+      reject(new Error('El selector nativo solo está disponible en Windows; escribe la ruta manualmente.'));
+      return;
+    }
+
+    const psScript = [
       'Add-Type -AssemblyName System.Windows.Forms;',
-      '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog;',
-      "$dialog.Description = 'Selecciona la carpeta del proyecto';",
-      '$dialog.ShowNewFolderButton = $true;',
-      'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
+      '$dlg.Description = "Selecciona la carpeta del proyecto";',
+      '$dlg.ShowNewFolderButton = $true;',
+      'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {',
       '  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;',
-      '  Write-Output $dialog.SelectedPath;',
+      '  Write-Output $dlg.SelectedPath',
       '}',
     ].join(' ');
 
-    const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
-      windowsHide: false,
-    });
-
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code !== 0 && stderr.trim()) {
-        reject(new Error(stderr.trim()));
-        return;
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { windowsHide: true, timeout: 120_000 },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const selected = stdout.trim();
+        if (!selected) {
+          resolve({ cancelled: true });
+          return;
+        }
+        resolve({ cancelled: false, projectDir: selected });
       }
-      const selected = stdout.trim();
-      resolve(selected || null);
-    });
+    );
   });
 }
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -224,9 +225,10 @@ async function startServer() {
         res.status(409).json({ error: 'La bóveda .panal ya está inicializada.' });
         return;
       }
-      const email = typeof req.body?.email === 'string' && req.body.email.trim()
-        ? req.body.email.trim().slice(0, 120)
-        : 'arquitecto@panal.local';
+      const email =
+        typeof req.body?.email === 'string' && req.body.email.trim()
+          ? req.body.email.trim().slice(0, 120)
+          : 'arquitecto@panal.local';
       const setup = await generateTotpSetup(email);
       res.json(setup);
     } catch (err) {
@@ -577,135 +579,101 @@ async function startServer() {
     };
   }
 
+  // --- Workspace Local Disk Routes ---
   app.post('/api/workspace/pick-folder', requireVaultSession, async (_req: AuthedRequest, res) => {
     try {
-      const selected = await pickWindowsFolder();
-      if (!selected) {
-        res.json({ canceled: true, projectDir: '', dirPath: '', path: '' });
-        return;
-      }
-      res.json({ canceled: false, projectDir: selected, dirPath: selected, path: selected });
+      const result = await pickFolderDialogWindows();
+      res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'No se pudo abrir el selector de carpetas.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error abriendo selector de carpetas.' });
     }
   });
 
-  app.post('/api/workspace/open', requireVaultSession, (req: AuthedRequest, res) => {
+  app.post('/api/workspace/open', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
       const projectDir = pickProjectDir(req.body);
       if (!projectDir) {
         res.status(400).json({ error: 'Debes indicar o elegir la ruta de una carpeta de proyecto válida.' });
         return;
       }
-      const scan = scanWorkspaceProject(projectDir);
-      res.json(scan);
+      const result = await scanWorkspace(projectDir);
+      res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo abrir la carpeta del proyecto.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo abrir la carpeta.' });
     }
   });
 
-  app.post('/api/workspace/materialize', requireVaultSession, requireScope('codeOptimization', 'Escribir proyecto en disco'), (req: AuthedRequest, res) => {
+  app.post('/api/workspace/materialize', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
-      const session = req.vaultSession!;
       const projectDir = pickProjectDir(req.body);
-      if (!projectDir) {
-        res.status(400).json({ error: 'Debes elegir una carpeta de destino antes de crear los archivos en disco.' });
+      const files = Array.isArray(req.body?.files) ? req.body.files : [];
+      if (!projectDir || files.length === 0) {
+        res.status(400).json({ error: 'Indica una carpeta válida y los archivos a generar.' });
         return;
       }
-      const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
-      const files = rawFiles
-        .filter((f: unknown): f is { path: string; content: string } => Boolean(f && typeof f === 'object'))
-        .map((f: { path?: unknown; content?: unknown }) => ({
-          path: typeof f.path === 'string' ? f.path : '',
-          content: typeof f.content === 'string' ? f.content : String(f.content ?? ''),
-        }))
-        .filter((f: { path: string }) => f.path.trim().length > 0);
-
-      if (files.length === 0) {
-        res.status(400).json({ error: 'No hay archivos generados para escribir en disco.' });
-        return;
-      }
-
-      const written = writeGeneratedProjectToDisk(projectDir, files);
-      const scan = scanWorkspaceProject(written.projectDir);
-
-      appendHistory(session.masterKey, session.salt, {
-        action: 'workspace.materialized',
-        actor: session.userName,
-        category: 'code',
-        detail: `${written.count} archivos creados en disco en "${written.projectDir}".`,
-      });
-
-      res.json({ ...written, scan });
+      const result = await materializeWorkspace(projectDir, files);
+      res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Error escribiendo proyecto en disco.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudieron crear los archivos en disco.' });
     }
   });
 
-  app.post('/api/workspace/file/read', requireVaultSession, (req: AuthedRequest, res) => {
+  app.post('/api/workspace/file/read', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
       const projectDir = pickProjectDir(req.body);
-      const relativePath = pickRelativeFilePath(req.body);
-      if (!projectDir || !relativePath) {
-        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
+      const filePath = pickRelativeFilePath(req.body);
+      if (!projectDir || !filePath) {
+        res.status(400).json({ error: 'Falta projectDir o filePath.' });
         return;
       }
-      res.json(readWorkspaceFile(projectDir, relativePath));
+      const result = await readWorkspaceFile(projectDir, filePath);
+      res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Error leyendo archivo.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo leer el archivo.' });
     }
   });
 
-  app.post('/api/workspace/file', requireVaultSession, (req: AuthedRequest, res) => {
+  app.put('/api/workspace/file', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
       const projectDir = pickProjectDir(req.body);
-      const relativePath = pickRelativeFilePath(req.body);
-      if (!projectDir || !relativePath) {
-        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
-        return;
-      }
-      if (typeof req.body?.content === 'string') {
-        res.json(writeWorkspaceFile(projectDir, relativePath, req.body.content));
-      } else {
-        res.json(readWorkspaceFile(projectDir, relativePath));
-      }
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Error procesando archivo.' });
-    }
-  });
-
-  app.put('/api/workspace/file', requireVaultSession, (req: AuthedRequest, res) => {
-    try {
-      const projectDir = pickProjectDir(req.body);
-      const relativePath = pickRelativeFilePath(req.body);
+      const filePath = pickRelativeFilePath(req.body);
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
-      if (!projectDir || !relativePath) {
-        res.status(400).json({ error: 'Ruta de carpeta y archivo son obligatorias.' });
+      if (!projectDir || !filePath) {
+        res.status(400).json({ error: 'Falta projectDir o filePath.' });
         return;
       }
-      res.json(writeWorkspaceFile(projectDir, relativePath, content));
+      const result = await writeWorkspaceFile(projectDir, filePath, content);
+      res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Error guardando archivo.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo guardar el archivo.' });
+    }
+  });
+
+  app.post('/api/workspace/file', requireVaultSession, async (req: AuthedRequest, res) => {
+    try {
+      const projectDir = pickProjectDir(req.body);
+      const filePath = pickRelativeFilePath(req.body);
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (!projectDir || !filePath) {
+        res.status(400).json({ error: 'Falta projectDir o filePath.' });
+        return;
+      }
+      const result = await writeWorkspaceFile(projectDir, filePath, content);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo guardar el archivo.' });
     }
   });
 
   app.post('/api/workspace/run-check', requireVaultSession, async (req: AuthedRequest, res) => {
     try {
-      const session = req.vaultSession!;
       const projectDir = pickProjectDir(req.body);
       const checkId = typeof req.body?.checkId === 'string' ? req.body.checkId.trim() : '';
       if (!projectDir || !checkId) {
-        res.status(400).json({ error: 'Indica la carpeta del proyecto y la verificación a ejecutar.' });
+        res.status(400).json({ error: 'Falta projectDir o checkId.' });
         return;
       }
-
       const result = await runWorkspaceCheck(projectDir, checkId);
-      appendHistory(session.masterKey, session.salt, {
-        action: result.ok ? 'workspace.check_passed' : 'workspace.check_failed',
-        actor: session.userName,
-        category: 'code',
-        detail: `${result.command} (${result.ok ? 'OK' : `exit ${result.exitCode}`}) en ${projectDir}`,
-      });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error ejecutando verificación.' });
@@ -717,29 +685,33 @@ async function startServer() {
       const session = req.vaultSession!;
       const projectDir = pickProjectDir(req.body);
       if (!projectDir) {
-        res.status(400).json({ error: 'Debes indicar la carpeta del proyecto para compilar .exe.' });
+        res.status(400).json({ error: 'Indica una carpeta de proyecto válida para compilar.' });
         return;
       }
-
       const result = await buildWorkspaceExe(projectDir);
       appendHistory(session.masterKey, session.salt, {
-        action: result.ok ? 'workspace.exe_built' : 'workspace.exe_failed',
+        action: 'workspace.exe_built',
         actor: session.userName,
         category: 'export',
-        detail: `Compilación .exe en "${projectDir}": ${result.ok ? 'exitosa' : `error ${result.exitCode}`}.`,
+        detail: result.ok
+          ? `Ejecutable compilado desde ${projectDir}${result.exePath ? ` → ${result.exePath}` : ''}.`
+          : `Fallo compilando .exe en ${projectDir}.`,
       });
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Error compilando .exe.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Error compilando ejecutable .exe.' });
     }
   });
 
+  // --- AI Engineering Routes ---
   app.post('/api/ai/generate-app', requireVaultSession, requireScope('codeOptimization', 'Optimizar código / generar apps'), async (req: AuthedRequest, res) => {
     try {
       const session = req.vaultSession!;
       const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
       const stack = typeof req.body?.stack === 'string' ? req.body.stack.trim() : '';
-      const folderStructure = typeof req.body?.folderStructure === 'string' ? req.body.folderStructure.trim() : '';
+      const folderStructure = Array.isArray(req.body?.folderStructure)
+        ? req.body.folderStructure.map((item: unknown) => String(item).trim()).filter(Boolean).slice(0, 20)
+        : undefined;
       if (!prompt) {
         res.status(400).json({ error: 'Describe la aplicación que deseas crear.' });
         return;
@@ -928,6 +900,7 @@ async function startServer() {
     }
   });
 
+  // --- Vite / Static Frontend Serving ---
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
