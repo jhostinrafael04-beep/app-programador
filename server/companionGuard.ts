@@ -10,6 +10,9 @@ const DATA_ROOT = process.env.PANAL_DATA_DIR
 const PANAL_DIR = path.resolve(DATA_ROOT, '.panal');
 const NETWORK_KEY_FILE = path.resolve(PANAL_DIR, 'llave_red.dat');
 
+const REG_ANCHOR_PATH = 'HKCU\\Software\\Panalcore\\SwarmAnchor';
+const REG_ANCHOR_VALUE = 'AnchorData';
+
 const SWARM_ROOT_SECRET =
   process.env.PANAL_CLUSTER_SECRET?.trim() ||
   'panalcore-swarm-2026-aes256-root-trust-v1';
@@ -32,24 +35,23 @@ export interface CompanionStatusItem extends CompanionRecord {
   state: 'verificado' | 'modificado' | 'faltante' | 'pendiente';
 }
 
-export interface CompanionNetworkPayload {
+interface CompanionNetworkPayload {
   magic: 'PANAL_NET1';
   version: number;
   clusterId: string;
+  packageId?: string;
+  singlePackageLock?: boolean;
   machineGuidHash: string;
   updatedAt: string;
   companions: CompanionRecord[];
 }
 
-export interface CompanionNetworkStatus {
-  sealed: boolean;
-  validForMachine: boolean;
-  allCompanionsOk: boolean;
-  machineFingerprint: string;
-  keyFilePath: string;
-  updatedAt: string | null;
-  error: string | null;
-  companions: CompanionStatusItem[];
+interface SwarmAnchorRecord {
+  magic: 'PANAL_ANCHOR1';
+  packageId: string;
+  machineGuidHash: string;
+  singlePackageLock: true;
+  updatedAt: string;
 }
 
 interface EncryptedNetworkEnvelope {
@@ -64,11 +66,72 @@ interface EncryptedNetworkEnvelope {
   updatedAt: string;
 }
 
-const DEFAULT_COMPANIONS: Array<{ id: string; name: string; required: boolean }> = [
-  { id: 'panalcore', name: 'Panalcore', required: true },
-  { id: 'app-programacion', name: 'app-programacion', required: true },
-  { id: 'guardian', name: 'Guardian', required: true },
-];
+export interface CompanionNetworkStatus {
+  sealed: boolean;
+  validForMachine: boolean;
+  allCompanionsOk: boolean;
+  machineFingerprint: string;
+  keyFilePath: string;
+  updatedAt: string | null;
+  error: string | null;
+  companions: CompanionStatusItem[];
+}
+
+function getAnchorFilePath(): string {
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(os.homedir(), 'AppData', 'Local');
+    return path.resolve(localAppData, 'Panalcore', '.ancla_red.json');
+  }
+  return path.resolve(DATA_ROOT, '.panal-ancla', '.ancla_red.json');
+}
+
+function parseValidAnchor(rawJson: string): SwarmAnchorRecord | null {
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<SwarmAnchorRecord>;
+    if (
+      parsed?.magic === 'PANAL_ANCHOR1' &&
+      parsed.singlePackageLock === true &&
+      typeof parsed.packageId === 'string' &&
+      typeof parsed.machineGuidHash === 'string'
+    ) {
+      return parsed as SwarmAnchorRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readSwarmAnchor(): SwarmAnchorRecord | null {
+  const anchorFile = getAnchorFilePath();
+  if (fs.existsSync(anchorFile)) {
+    try {
+      const parsed = parseValidAnchor(fs.readFileSync(anchorFile, 'utf8'));
+      if (parsed) return parsed;
+    } catch {
+      // fallback to registry
+    }
+  }
+
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'reg',
+        ['query', REG_ANCHOR_PATH, '/v', REG_ANCHOR_VALUE],
+        { encoding: 'utf8', windowsHide: true, timeout: 5000 }
+      );
+      const match = out.match(new RegExp(`${REG_ANCHOR_VALUE}\\s+REG_SZ\\s+([^\\r\\n]+)`, 'i'));
+      if (match && match[1]?.trim()) {
+        const decoded = Buffer.from(match[1].trim(), 'base64').toString('utf8');
+        const parsed = parseValidAnchor(decoded);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // registry key not present
+    }
+  }
+  return null;
+}
 
 export function getHardwareMachineGuid(): string {
   if (process.platform === 'win32') {
@@ -112,12 +175,7 @@ function deriveSwarmKey(salt: Buffer): Buffer {
 }
 
 function computeEnvelopeHmac(key: Buffer, iv: Buffer, authTag: Buffer, ciphertext: Buffer): string {
-  return crypto
-    .createHmac('sha256', key)
-    .update(iv)
-    .update(authTag)
-    .update(ciphertext)
-    .digest('hex');
+  return crypto.createHmac('sha256', key).update(iv).update(authTag).update(ciphertext).digest('hex');
 }
 
 export function computeFileSha256(filePath: string): string {
@@ -127,42 +185,7 @@ export function computeFileSha256(filePath: string): string {
   return hash.digest('hex');
 }
 
-function sealPayload(payload: CompanionNetworkPayload): void {
-  if (!fs.existsSync(PANAL_DIR)) {
-    fs.mkdirSync(PANAL_DIR, { recursive: true, mode: 0o700 });
-  }
-  const salt = crypto.randomBytes(16);
-  const iv = crypto.randomBytes(12);
-  const key = deriveSwarmKey(salt);
-
-  try {
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    const hmac = computeEnvelopeHmac(key, iv, authTag, ciphertext);
-
-    const envelope: EncryptedNetworkEnvelope = {
-      magic: 'PANAL_NET1',
-      algorithm: 'AES-256-GCM',
-      kdf: 'scrypt',
-      salt: salt.toString('base64'),
-      iv: iv.toString('base64'),
-      authTag: authTag.toString('base64'),
-      ciphertext: ciphertext.toString('base64'),
-      hmac,
-      updatedAt: payload.updatedAt,
-    };
-
-    const tmpPath = `${NETWORK_KEY_FILE}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpPath, NETWORK_KEY_FILE);
-  } finally {
-    key.fill(0);
-  }
-}
-
-export function decryptCompanionNetwork(): {
+function decryptCompanionNetwork(): {
   payload: CompanionNetworkPayload | null;
   error: string | null;
 } {
@@ -205,8 +228,7 @@ export function decryptCompanionNetwork(): {
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
     const payload = JSON.parse(decrypted) as CompanionNetworkPayload;
 
-    const currentMachineHash = getMachineFingerprint();
-    if (payload.machineGuidHash !== currentMachineHash) {
+    if (payload.machineGuidHash !== getMachineFingerprint()) {
       return {
         payload: null,
         error: 'Equipo no autorizado: esta llave pertenece a otro computador.',
@@ -224,44 +246,49 @@ export function decryptCompanionNetwork(): {
   }
 }
 
-export function getCompanionNetworkStatus(): CompanionNetworkStatus {
+export function verifyStrictStartup(
+  currentAgentId: string,
+  currentExePath?: string
+): { ok: boolean; reason?: string; status: CompanionNetworkStatus } {
   const machineFingerprint = getMachineFingerprint();
-  const sealed = fs.existsSync(NETWORK_KEY_FILE);
+  const anchor = readSwarmAnchor();
 
-  if (!sealed) {
-    return {
-      sealed: false,
-      validForMachine: true,
+  const fail = (reason: string, sealed = fs.existsSync(NETWORK_KEY_FILE), validForMachine = false) => ({
+    ok: false,
+    reason,
+    status: {
+      sealed,
+      validForMachine,
       allCompanionsOk: false,
       machineFingerprint,
       keyFilePath: NETWORK_KEY_FILE,
       updatedAt: null,
-      error: null,
-      companions: DEFAULT_COMPANIONS.map((c) => ({
-        ...c,
-        exePath: '',
-        sha256: '',
-        addedAt: '',
-        exists: false,
-        liveSha256: null,
-        integrityOk: false,
-        state: 'pendiente',
-      })),
-    };
+      error: reason,
+      companions: [],
+    } satisfies CompanionNetworkStatus,
+  });
+
+  if (anchor && anchor.machineGuidHash !== machineFingerprint) {
+    return fail('Acceso bloqueado: el ancla de paquete único no coincide con este computador.');
+  }
+
+  if (!fs.existsSync(NETWORK_KEY_FILE)) {
+    return fail(
+      anchor
+        ? 'Acceso bloqueado: se eliminó .panal/llave_red.dat de un paquete único sellado.'
+        : 'Acceso bloqueado: no existe la llave cifrada .panal/llave_red.dat. Sella la red desde Panalcore → Certificado.',
+      false,
+      !anchor
+    );
   }
 
   const { payload, error } = decryptCompanionNetwork();
   if (!payload) {
-    return {
-      sealed: true,
-      validForMachine: false,
-      allCompanionsOk: false,
-      machineFingerprint,
-      keyFilePath: NETWORK_KEY_FILE,
-      updatedAt: null,
-      error: error || 'Error verificando llave de compañeros.',
-      companions: [],
-    };
+    return fail(error || 'Acceso bloqueado: este computador no coincide con la llave cifrada.', true, false);
+  }
+
+  if (anchor && payload.packageId !== anchor.packageId) {
+    return fail('Acceso bloqueado: .panal/llave_red.dat no coincide con el paquete único sellado en este equipo.', true, false);
   }
 
   const companions: CompanionStatusItem[] = payload.companions.map((comp) => {
@@ -280,107 +307,72 @@ export function getCompanionNetworkStatus(): CompanionNetworkStatus {
       : integrityOk
         ? 'verificado'
         : 'modificado';
-
-    return {
-      ...comp,
-      exists,
-      liveSha256,
-      integrityOk,
-      state,
-    };
+    return { ...comp, exists, liveSha256, integrityOk, state };
   });
 
-  const allCompanionsOk =
-    companions.length > 0 &&
-    companions.every((c) => !c.required || c.state === 'verificado');
-
-  return {
-    sealed: true,
-    validForMachine: true,
-    allCompanionsOk,
-    machineFingerprint,
-    keyFilePath: NETWORK_KEY_FILE,
-    updatedAt: payload.updatedAt,
-    error: null,
-    companions,
-  };
-}
-
-export function refreshCompanionHash(companionId: string, exePath: string): CompanionNetworkStatus | null {
-  if (!fs.existsSync(NETWORK_KEY_FILE)) return null;
-  const { payload } = decryptCompanionNetwork();
-  if (!payload) return null;
-
-  const resolved = path.resolve(exePath);
-  if (!fs.existsSync(resolved)) return null;
-
-  const target = payload.companions.find((c) => c.id === companionId);
-  if (!target) return null;
-
-  target.exePath = resolved;
-  target.sha256 = computeFileSha256(resolved);
-  payload.updatedAt = new Date().toISOString();
-  sealPayload(payload);
-  return getCompanionNetworkStatus();
-}
-
-export function verifyStrictStartup(
-  currentAgentId: string,
-  currentExePath?: string
-): { ok: boolean; reason?: string; status: CompanionNetworkStatus } {
-  const status = getCompanionNetworkStatus();
-  if (!status.sealed) {
-    return {
-      ok: false,
-      reason: 'Acceso bloqueado: falta la llave cifrada .panal/llave_red.dat. Séllala primero desde Panalcore → Certificado.',
-      status,
-    };
-  }
-  if (!status.validForMachine) {
-    return {
-      ok: false,
-      reason: status.error || 'Acceso bloqueado: este computador no coincide con la llave cifrada.',
-      status,
-    };
-  }
-
-  const missing = status.companions.filter((c) => c.required && c.state === 'faltante');
+  const missing = companions.filter((c) => c.required && c.state === 'faltante');
   if (missing.length > 0) {
     return {
       ok: false,
       reason: `Acceso bloqueado: faltan los compañeros obligatorios: ${missing.map((m) => m.name).join(', ')}.`,
-      status,
+      status: {
+        sealed: true,
+        validForMachine: true,
+        allCompanionsOk: false,
+        machineFingerprint,
+        keyFilePath: NETWORK_KEY_FILE,
+        updatedAt: payload.updatedAt,
+        error: null,
+        companions,
+      },
     };
   }
 
-  const tampered = status.companions.filter((c) => c.state === 'modificado');
+  const tampered = companions.filter((c) => c.required && c.state === 'modificado');
   if (tampered.length > 0) {
     return {
       ok: false,
       reason: `Alerta de integridad: se detectó modificación no autorizada en: ${tampered.map((t) => t.name).join(', ')}.`,
-      status,
+      status: {
+        sealed: true,
+        validForMachine: true,
+        allCompanionsOk: false,
+        machineFingerprint,
+        keyFilePath: NETWORK_KEY_FILE,
+        updatedAt: payload.updatedAt,
+        error: null,
+        companions,
+      },
     };
   }
 
-  const selfEntry = status.companions.find((c) => c.id === currentAgentId);
+  const selfEntry = companions.find((c) => c.id === currentAgentId);
   if (!selfEntry) {
-    return {
-      ok: false,
-      reason: `Agente no autorizado: "${currentAgentId}" no está firmado en .panal/llave_red.dat.`,
-      status,
-    };
+    return fail(`Agente no autorizado: "${currentAgentId}" no está firmado en .panal/llave_red.dat.`, true, true);
   }
 
   if (currentExePath && fs.existsSync(currentExePath)) {
     const runningHash = computeFileSha256(currentExePath);
     if (runningHash !== selfEntry.sha256) {
-      return {
-        ok: false,
-        reason: `Ejecutable alterado o clonado: la firma de "${selfEntry.name}" no coincide con .panal/llave_red.dat.`,
-        status,
-      };
+      return fail(
+        `Ejecutable alterado o clonado: la firma de "${selfEntry.name}" no coincide con .panal/llave_red.dat.`,
+        true,
+        true
+      );
     }
   }
 
-  return { ok: true, status };
+  return {
+    ok: true,
+    status: {
+      sealed: true,
+      validForMachine: true,
+      allCompanionsOk: true,
+      machineFingerprint,
+      keyFilePath: NETWORK_KEY_FILE,
+      updatedAt: payload.updatedAt,
+      error: null,
+      companions,
+    },
+  };
 }
