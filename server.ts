@@ -55,6 +55,7 @@ import {
   scanWorkspace,
   writeWorkspaceFile,
 } from './server/workspace.ts';
+import { verifyStrictStartup } from './server/companionGuard.ts';
 
 if (!process.env.GEMINI_API_KEY && process.env.PANAL_DATA_DIR) {
   const dataEnvPath = path.join(process.env.PANAL_DATA_DIR, '.env');
@@ -108,7 +109,6 @@ function pickFolderDialogWindows(): Promise<{ cancelled: boolean; projectDir?: s
       reject(new Error('El selector nativo solo está disponible en Windows; escribe la ruta manualmente.'));
       return;
     }
-
     const psScript = [
       'Add-Type -AssemblyName System.Windows.Forms;',
       '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog;',
@@ -119,7 +119,6 @@ function pickFolderDialogWindows(): Promise<{ cancelled: boolean; projectDir?: s
       '  Write-Output $dlg.SelectedPath',
       '}',
     ].join(' ');
-
     execFile(
       'powershell.exe',
       ['-NoProfile', '-STA', '-Command', psScript],
@@ -146,7 +145,6 @@ function pickIconDialogWindows(): Promise<{ cancelled: boolean; iconPath?: strin
       reject(new Error('El selector nativo solo está disponible en Windows; escribe la ruta del icono manualmente.'));
       return;
     }
-
     const psScript = [
       'Add-Type -AssemblyName System.Windows.Forms;',
       '$dlg = New-Object System.Windows.Forms.OpenFileDialog;',
@@ -157,7 +155,6 @@ function pickIconDialogWindows(): Promise<{ cancelled: boolean; iconPath?: strin
       '  Write-Output $dlg.FileName',
       '}',
     ].join(' ');
-
     execFile(
       'powershell.exe',
       ['-NoProfile', '-STA', '-Command', psScript],
@@ -182,7 +179,6 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
-
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -190,6 +186,18 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
+    if (process.env.PANAL_STRICT_COMPANIONS === '1') {
+      const check = verifyStrictStartup('app-programacion', process.env.PANAL_EXEC_PATH || undefined);
+      if (!check.ok) {
+        res.status(403).json({
+          ok: false,
+          service: 'app-programador',
+          blocked: true,
+          error: check.reason || 'Acceso bloqueado: faltan compañeros autorizados o el equipo no coincide.',
+        });
+        return;
+      }
+    }
     res.json({ ok: true, service: 'app-programador' });
   });
 
@@ -214,7 +222,6 @@ async function startServer() {
       });
       masterKey.fill(0);
       salt.fill(0);
-
       res.json({
         token: session.token,
         user: {
@@ -280,14 +287,12 @@ async function startServer() {
         res.status(409).json({ error: 'La bóveda .panal ya está inicializada.' });
         return;
       }
-
       const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
       const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
       const organization = typeof req.body?.organization === 'string' ? req.body.organization.trim() : 'Panalcore';
       const masterPassword = typeof req.body?.masterPassword === 'string' ? req.body.masterPassword : '';
       const totpSecretBase32 = typeof req.body?.totpSecretBase32 === 'string' ? req.body.totpSecretBase32.trim() : '';
       const totpCode = typeof req.body?.totpCode === 'string' ? req.body.totpCode.trim() : '';
-
       if (fullName.length < 2) {
         res.status(400).json({ error: 'Ingresa tu nombre completo (mínimo 2 caracteres).' });
         return;
@@ -304,7 +309,6 @@ async function startServer() {
         res.status(400).json({ error: 'El código de 6 dígitos de autenticación multifactor (MFA) no es válido.' });
         return;
       }
-
       const { recoveryCodes, masterKey, salt } = initializeVault({
         fullName,
         email,
@@ -312,7 +316,6 @@ async function startServer() {
         masterPassword,
         totpSecretBase32,
       });
-
       const session = createSession({
         masterKey,
         salt,
@@ -322,7 +325,6 @@ async function startServer() {
       });
       masterKey.fill(0);
       salt.fill(0);
-
       res.status(201).json({
         token: session.token,
         user: { fullName, email, role: 'architect', organization },
@@ -342,20 +344,16 @@ async function startServer() {
       });
       return;
     }
-
     try {
       const masterPassword = typeof req.body?.masterPassword === 'string' ? req.body.masterPassword : '';
       const mfaCode = typeof req.body?.mfaCode === 'string' ? req.body.mfaCode.trim() : '';
-
       if (!masterPassword || !mfaCode) {
         res.status(400).json({ error: 'Se requiere contraseña maestra y código MFA de 6 dígitos.' });
         return;
       }
-
       const { masterKey, salt, identity, usedRecoveryCode } = unlockVault({ masterPassword, mfaCode });
       recordUnlockAttempt(clientKey, true);
       ensureAgentesFile(masterKey, salt);
-
       appendHistory(masterKey, salt, {
         action: usedRecoveryCode ? 'vault.unlocked_recovery' : 'vault.unlocked_mfa',
         actor: identity.fullName,
@@ -364,7 +362,6 @@ async function startServer() {
           ? 'Acceso autorizado usando un código de recuperación MFA de un solo uso.'
           : 'Acceso autorizado con contraseña maestra y verificación TOTP MFA.',
       });
-
       const session = createSession({
         masterKey,
         salt,
@@ -374,7 +371,6 @@ async function startServer() {
       });
       masterKey.fill(0);
       salt.fill(0);
-
       res.json({
         token: session.token,
         usedRecoveryCode,
@@ -411,7 +407,6 @@ async function startServer() {
       const config = readDecryptedFile<VaultConfig>('configuracion.dat', session.masterKey);
       config.agents = agents;
       const remainingRecoveryCodes = identity.recoveryCodeHashes.filter((c) => !c.used).length;
-
       res.json({
         user: {
           fullName: identity.fullName,
@@ -445,7 +440,6 @@ async function startServer() {
       }
       const envelope = readRawEnvelope(fileName);
       const data = readDecryptedFile<unknown>(fileName, session.masterKey);
-
       let safeData = data;
       if (fileName === 'identidad.dat' && data && typeof data === 'object') {
         const id = data as IdentityData;
@@ -463,7 +457,6 @@ async function startServer() {
           recoveryCodesTotal: id.recoveryCodeHashes.length,
         };
       }
-
       res.json({
         name: fileName,
         envelope,
@@ -483,7 +476,6 @@ async function startServer() {
         res.status(400).json({ error: 'Matriz de permisos inválida.' });
         return;
       }
-
       const updated: PermissionMatrix = {
         ...current,
         updatedAt: new Date().toISOString(),
@@ -499,7 +491,6 @@ async function startServer() {
           exportBackup: Boolean(incoming.exportBackup ?? current.scopes.exportBackup),
         },
       };
-
       const env = readRawEnvelope('permisos.dat');
       writeEncryptedFile('permisos.dat', updated, session.masterKey, session.salt, env.keyVersion);
       appendHistory(session.masterKey, session.salt, {
@@ -508,7 +499,6 @@ async function startServer() {
         category: 'security',
         detail: 'Se actualizaron los permisos granulares en .panal/permisos.dat.',
       });
-
       res.json(updated);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Error actualizando permisos.' });
@@ -541,12 +531,10 @@ async function startServer() {
       const session = req.vaultSession!;
       const current = readDecryptedFile<VaultConfig>('configuracion.dat', session.masterKey);
       const env = readRawEnvelope('configuracion.dat');
-
       const allowedThinking = ['low', 'medium', 'high'];
       const nextThinking = allowedThinking.includes(req.body?.thinkingLevel)
         ? req.body.thinkingLevel
         : current.thinkingLevel;
-
       const updated: VaultConfig = {
         ...current,
         thinkingLevel: nextThinking,
@@ -562,7 +550,6 @@ async function startServer() {
           : current.automations,
         updatedAt: new Date().toISOString(),
       };
-
       writeEncryptedFile('configuracion.dat', updated, session.masterKey, session.salt, env.keyVersion);
       if (Array.isArray(req.body?.agents)) {
         writeEncryptedFile('agentes.dat', updated.agents, session.masterKey, session.salt, env.keyVersion);
@@ -582,7 +569,6 @@ async function startServer() {
         res.status(400).json({ error: 'La nueva contraseña maestra debe tener al menos 10 caracteres.' });
         return;
       }
-
       const { newMasterKey, newSalt, newKeyVersion } = rotateVaultKeys(
         session.masterKey,
         currentPassword,
@@ -592,7 +578,6 @@ async function startServer() {
       updateSessionKeys(session.token, newMasterKey, newSalt);
       newMasterKey.fill(0);
       newSalt.fill(0);
-
       res.json({ ok: true, keyVersion: newKeyVersion });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Error rotando claves AES-256.' });
@@ -765,7 +750,6 @@ async function startServer() {
         res.status(400).json({ error: 'Describe la aplicación que deseas crear.' });
         return;
       }
-
       const result = await generateAppBlueprint(prompt, stack, 'high', folderStructure);
       appendHistory(session.masterKey, session.salt, {
         action: 'app.generated',
@@ -789,7 +773,6 @@ async function startServer() {
         res.status(400).json({ error: 'Proporciona código para optimizar.' });
         return;
       }
-
       const result = await optimizeCode(code, language, focus, 'medium');
       appendHistory(session.masterKey, session.salt, {
         action: 'code.optimized',
@@ -813,7 +796,6 @@ async function startServer() {
         res.status(400).json({ error: 'Incluye código o especificación para documentar.' });
         return;
       }
-
       const markdown = await generateDocumentation(code, docType, projectName, 'medium');
       appendHistory(session.masterKey, session.salt, {
         action: 'docs.generated',
@@ -836,7 +818,6 @@ async function startServer() {
         res.status(400).json({ error: 'Describe el sistema o reto arquitectónico.' });
         return;
       }
-
       const markdown = await suggestArchitecture(problem, constraints, 'high');
       appendHistory(session.masterKey, session.salt, {
         action: 'architecture.advised',
@@ -860,14 +841,11 @@ async function startServer() {
       const thinkingLevel = ['low', 'medium', 'high'].includes(req.body?.thinkingLevel)
         ? req.body.thinkingLevel
         : 'medium';
-
       if (!goal) {
         res.status(400).json({ error: 'Define el objetivo que debe ejecutar el agente.' });
         return;
       }
-
       const output = await runAgentTask({ agentName, systemPrompt, goal, contextCode, thinkingLevel });
-
       appendMessage(session.masterKey, session.salt, {
         sender: agentName,
         channel: 'agente',
@@ -880,7 +858,6 @@ async function startServer() {
         category: 'agent',
         detail: `Objetivo ejecutado: "${goal.slice(0, 90)}".`,
       });
-
       res.json({ output });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando agente.' });
@@ -897,12 +874,10 @@ async function startServer() {
       const previousOutputs = Array.isArray(req.body?.previousOutputs)
         ? req.body.previousOutputs.map(String)
         : [];
-
       if (!stepInstruction.trim()) {
         res.status(400).json({ error: 'Instrucción de paso vacía.' });
         return;
       }
-
       const output = await runAutomationStep({
         workflowName,
         stepIndex,
@@ -910,7 +885,6 @@ async function startServer() {
         inputContext,
         previousOutputs,
       });
-
       if (stepIndex === 0) {
         appendHistory(session.masterKey, session.salt, {
           action: 'automation.started',
@@ -919,7 +893,6 @@ async function startServer() {
           detail: `Inicio de automatización "${workflowName}".`,
         });
       }
-
       res.json({ output });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Error ejecutando paso de automatización.' });
@@ -935,7 +908,6 @@ async function startServer() {
         res.status(400).json({ error: 'Comando vacío.' });
         return;
       }
-
       const output = await runCliAssistant(command, contextCode);
       appendHistory(session.masterKey, session.salt, {
         action: 'cli.executed',
